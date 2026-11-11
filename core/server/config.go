@@ -17,8 +17,12 @@ import (
 )
 
 const (
-	defaultStreamReceiveWindow = 8388608                            // 8MB
-	defaultConnReceiveWindow   = defaultStreamReceiveWindow * 5 / 2 // 20MB
+	// Window / RTT bounds an upload. The upstream 8 MB / 20 MB held one
+	// PandaCore upload at 200 ms RTT and 1% loss to 120 Mbit/s, where these
+	// moved 218 (2026-11-11). A connection only buffers this much when the
+	// target drains slower than the client sends.
+	defaultStreamReceiveWindow = 16 << 20                           // 16 MiB
+	defaultConnReceiveWindow   = defaultStreamReceiveWindow * 5 / 2 // 40 MiB
 	defaultMaxIdleTimeout      = 30 * time.Second
 	defaultMaxIncomingStreams  = 1024
 	defaultUDPIdleTimeout      = 60 * time.Second
