@@ -19,7 +19,7 @@ const (
 ░▀░▀░░▀░░▀▀▀░░▀░░▀▀▀░▀░▀░▀▀▀░▀░▀░░░▀▀▀
 `
 	appDesc    = "a powerful, lightning fast and censorship resistant proxy"
-	appFork    = "PandaFan modified 2026-09-06"
+	appFork    = "PandaFan modified 2026-12-14"
 	appAuthors = "Aperture Internet Laboratory <https://github.com/apernet>"
 
 	appLogLevelEnv           = "HYSTERIA_LOG_LEVEL"

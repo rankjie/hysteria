@@ -1,6 +1,6 @@
 # PandaFan Hysteria fork
 
-Upstream: `apernet/hysteria`, master `619a6f8` (2026-09-06).
+Upstream: `apernet/hysteria`, master `503144a` (2026-12-14).
 Publishing branch: `rankjie/hysteria`, `master`.
 
 ## Credential revocation
@@ -28,7 +28,7 @@ stable-path CI artifact publishing. Control-plane RPC callers remain asynchronou
 
 ## Build identification
 
-`hysteria version` and `hysteria -v` print `PandaFan modified 2026-09-06`.
+`hysteria version` and `hysteria -v` print `PandaFan modified 2026-12-14`.
 This source marker is independent of release ldflags. The date identifies the
 fork source update; full version output also includes CI build date and commit.
 The master build checks both commands before publishing artifacts.

@@ -53,8 +53,8 @@ jobs:
         run: |
           set -euo pipefail
           build/hysteria-linux-amd64 version | tee /tmp/hysteria-version.txt
-          grep -F "PandaFan modified 2026-09-06" /tmp/hysteria-version.txt
-          build/hysteria-linux-amd64 -v | grep -F "PandaFan modified 2026-09-06"
+          grep -F "PandaFan modified 2026-12-14" /tmp/hysteria-version.txt
+          build/hysteria-linux-amd64 -v | grep -F "PandaFan modified 2026-12-14"
 
       - name: Generate hashes
         run: |
