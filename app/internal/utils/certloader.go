@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -9,13 +10,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 type LocalCertificateLoader struct {
-	CertFile string
-	KeyFile  string
-	SNIGuard SNIGuardFunc
+	CertFile      string
+	KeyFile       string
+	SNIGuard      SNIGuardFunc
+	OnReload      func(cert *x509.Certificate)
+	OnReloadError func(err error)
 
 	lock  sync.Mutex
 	cache atomic.Pointer[localCertificateCache]
@@ -23,15 +25,27 @@ type LocalCertificateLoader struct {
 
 type SNIGuardFunc func(info *tls.ClientHelloInfo, cert *tls.Certificate) error
 
-// localCertificateCache holds the certificate and its mod times.
+// localCertificateCache holds the certificate and its file metadata.
 // this struct is designed to be read-only.
 //
 // to update the cache, use LocalCertificateLoader.makeCache and
 // update the LocalCertificateLoader.cache field.
 type localCertificateCache struct {
 	certificate *tls.Certificate
-	certModTime time.Time
-	keyModTime  time.Time
+	certInfo    os.FileInfo
+	keyInfo     os.FileInfo
+}
+
+func FormatCertificateSHA256(cert *x509.Certificate) string {
+	if cert == nil || len(cert.Raw) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(cert.Raw)
+	parts := make([]string, len(sum))
+	for i, b := range sum {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	return strings.Join(parts, ":")
 }
 
 func (l *LocalCertificateLoader) InitializeCache() error {
@@ -45,6 +59,28 @@ func (l *LocalCertificateLoader) InitializeCache() error {
 
 	l.cache.Store(cache)
 	return nil
+}
+
+// Reload unconditionally reads CertFile and KeyFile from disk, validates them,
+// and atomically swaps the cached certificate. On error, the previous cached
+// certificate stays active.
+func (l *LocalCertificateLoader) Reload() (*x509.Certificate, error) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+
+	newCache, err := l.makeCache()
+	if err != nil {
+		if l.OnReloadError != nil {
+			l.OnReloadError(err)
+		}
+		return nil, err
+	}
+
+	l.cache.Store(newCache)
+	if l.OnReload != nil {
+		l.OnReload(newCache.certificate.Leaf)
+	}
+	return newCache.certificate.Leaf, nil
 }
 
 func (l *LocalCertificateLoader) GetCertificate(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -64,52 +100,59 @@ func (l *LocalCertificateLoader) GetCertificate(info *tls.ClientHelloInfo) (*tls
 	return cert, nil
 }
 
-func (l *LocalCertificateLoader) checkModTime() (certModTime, keyModTime time.Time, err error) {
-	fi, err := os.Stat(l.CertFile)
+func (l *LocalCertificateLoader) statFiles() (certInfo, keyInfo os.FileInfo, err error) {
+	certInfo, err = os.Stat(l.CertFile)
 	if err != nil {
 		err = fmt.Errorf("failed to stat certificate file: %w", err)
-		return certModTime, keyModTime, err
+		return nil, nil, err
 	}
-	certModTime = fi.ModTime()
+	if l.KeyFile == l.CertFile {
+		return certInfo, certInfo, nil
+	}
 
-	fi, err = os.Stat(l.KeyFile)
+	keyInfo, err = os.Stat(l.KeyFile)
 	if err != nil {
 		err = fmt.Errorf("failed to stat key file: %w", err)
-		return certModTime, keyModTime, err
+		return nil, nil, err
 	}
-	keyModTime = fi.ModTime()
-	return certModTime, keyModTime, err
+	return certInfo, keyInfo, nil
+}
+
+func fileInfoChanged(prev, cur os.FileInfo) bool {
+	if prev == nil || cur == nil {
+		return true
+	}
+	return !os.SameFile(prev, cur) || !prev.ModTime().Equal(cur.ModTime()) || prev.Size() != cur.Size()
 }
 
 func (l *LocalCertificateLoader) makeCache() (cache *localCertificateCache, err error) {
 	c := &localCertificateCache{}
 
-	c.certModTime, c.keyModTime, err = l.checkModTime()
+	c.certInfo, c.keyInfo, err = l.statFiles()
 	if err != nil {
-		return cache, err
+		return nil, err
 	}
 
 	cert, err := tls.LoadX509KeyPair(l.CertFile, l.KeyFile)
 	if err != nil {
-		return cache, err
+		return nil, err
 	}
 	c.certificate = &cert
 	if c.certificate.Leaf == nil {
 		// certificate.Leaf was left nil by tls.LoadX509KeyPair before Go 1.23
 		c.certificate.Leaf, err = x509.ParseCertificate(cert.Certificate[0])
 		if err != nil {
-			return cache, err
+			return nil, err
 		}
 	}
 
-	cache = c
-	return cache, err
+	return c, nil
 }
 
 func (l *LocalCertificateLoader) getCertificateWithCache() (*tls.Certificate, error) {
 	cache := l.cache.Load()
 
-	certModTime, keyModTime, terr := l.checkModTime()
+	certInfo, keyInfo, terr := l.statFiles()
 	if terr != nil {
 		if cache != nil {
 			// use cache when file is temporarily unavailable
@@ -118,7 +161,7 @@ func (l *LocalCertificateLoader) getCertificateWithCache() (*tls.Certificate, er
 		return nil, terr
 	}
 
-	if cache != nil && cache.certModTime.Equal(certModTime) && cache.keyModTime.Equal(keyModTime) {
+	if cache != nil && !fileInfoChanged(cache.certInfo, certInfo) && !fileInfoChanged(cache.keyInfo, keyInfo) {
 		// cache is up-to-date
 		return cache.certificate, nil
 	}
@@ -140,6 +183,9 @@ func (l *LocalCertificateLoader) getCertificateWithCache() (*tls.Certificate, er
 
 	newCache, err := l.makeCache()
 	if err != nil {
+		if l.OnReloadError != nil {
+			l.OnReloadError(err)
+		}
 		if cache != nil {
 			// use cache when loading failed
 			return cache.certificate, nil
@@ -148,6 +194,9 @@ func (l *LocalCertificateLoader) getCertificateWithCache() (*tls.Certificate, er
 	}
 
 	l.cache.Store(newCache)
+	if l.OnReload != nil {
+		l.OnReload(newCache.certificate.Leaf)
+	}
 	return newCache.certificate, nil
 }
 

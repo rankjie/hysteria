@@ -956,12 +956,18 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 }
 
 func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
+	_, err := c.fillTLSConfigWithLoader(hyConfig)
+	return err
+}
+
+func (c *serverConfig) fillTLSConfigWithLoader(hyConfig *server.Config) (*utils.LocalCertificateLoader, error) {
 	if c.TLS == nil && c.ACME == nil {
-		return configError{Field: "tls", Err: errors.New("must set either tls or acme")}
+		return nil, configError{Field: "tls", Err: errors.New("must set either tls or acme")}
 	}
 	if c.TLS != nil && c.ACME != nil {
-		return configError{Field: "tls", Err: errors.New("cannot set both tls and acme")}
+		return nil, configError{Field: "tls", Err: errors.New("cannot set both tls and acme")}
 	}
+	var certLoader *utils.LocalCertificateLoader
 	if c.TLS != nil {
 		// SNI guard
 		var sniGuard utils.SNIGuardFunc
@@ -973,16 +979,31 @@ func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
 		case "disable":
 			sniGuard = nil
 		default:
-			return configError{Field: "tls.sniGuard", Err: errors.New("unsupported SNI guard")}
+			return nil, configError{Field: "tls.sniGuard", Err: errors.New("unsupported SNI guard")}
 		}
 		// Local TLS cert
 		if c.TLS.Cert == "" || c.TLS.Key == "" {
-			return configError{Field: "tls", Err: errors.New("empty cert or key path")}
+			return nil, configError{Field: "tls", Err: errors.New("empty cert or key path")}
 		}
-		certLoader := &utils.LocalCertificateLoader{
+		certLoader = &utils.LocalCertificateLoader{
 			CertFile: c.TLS.Cert,
 			KeyFile:  c.TLS.Key,
 			SNIGuard: sniGuard,
+			OnReload: func(cert *x509.Certificate) {
+				if logger == nil || cert == nil {
+					return
+				}
+				logger.Info("reloaded TLS certificate",
+					zap.String("sha256", utils.FormatCertificateSHA256(cert)),
+					zap.Time("notBefore", cert.NotBefore.UTC()),
+					zap.Time("notAfter", cert.NotAfter.UTC()))
+			},
+			OnReloadError: func(err error) {
+				if logger == nil {
+					return
+				}
+				logger.Error("failed to reload TLS certificate, keeping previous certificate", zap.Error(err))
+			},
 		}
 		// Try loading the cert-key pair here to catch errors early
 		// (e.g. invalid files or insufficient permissions)
@@ -991,13 +1012,13 @@ func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
 			var pathErr *os.PathError
 			if errors.As(err, &pathErr) {
 				if pathErr.Path == c.TLS.Cert {
-					return configError{Field: "tls.cert", Err: pathErr}
+					return nil, configError{Field: "tls.cert", Err: pathErr}
 				}
 				if pathErr.Path == c.TLS.Key {
-					return configError{Field: "tls.key", Err: pathErr}
+					return nil, configError{Field: "tls.key", Err: pathErr}
 				}
 			}
-			return configError{Field: "tls", Err: err}
+			return nil, configError{Field: "tls", Err: err}
 		}
 		// Use GetCertificate instead of Certificates so that
 		// users can update the cert without restarting the server.
@@ -1006,11 +1027,11 @@ func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
 		if c.TLS.ClientCA != "" {
 			ca, err := os.ReadFile(c.TLS.ClientCA)
 			if err != nil {
-				return configError{Field: "tls.clientCA", Err: err}
+				return nil, configError{Field: "tls.clientCA", Err: err}
 			}
 			cPool := x509.NewCertPool()
 			if !cPool.AppendCertsFromPEM(ca) {
-				return configError{Field: "tls.clientCA", Err: errors.New("failed to parse client CA certificate")}
+				return nil, configError{Field: "tls.clientCA", Err: errors.New("failed to parse client CA certificate")}
 			}
 			hyConfig.TLSConfig.ClientCAs = cPool
 		}
@@ -1044,11 +1065,11 @@ func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
 			cmIssuer.CA = certmagic.ZeroSSLProductionCA
 			eab, err := genZeroSSLEAB(c.ACME.Email)
 			if err != nil {
-				return configError{Field: "acme.ca", Err: err}
+				return nil, configError{Field: "acme.ca", Err: err}
 			}
 			cmIssuer.ExternalAccount = eab
 		default:
-			return configError{Field: "acme.ca", Err: errors.New("unsupported CA")}
+			return nil, configError{Field: "acme.ca", Err: errors.New("unsupported CA")}
 		}
 
 		switch strings.ToLower(c.ACME.Type) {
@@ -1066,10 +1087,10 @@ func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
 			cmIssuer.DisableHTTPChallenge = true
 			cmIssuer.DisableTLSALPNChallenge = true
 			if c.ACME.DNS.Name == "" {
-				return configError{Field: "acme.dns.name", Err: errors.New("empty DNS provider name")}
+				return nil, configError{Field: "acme.dns.name", Err: errors.New("empty DNS provider name")}
 			}
 			if c.ACME.DNS.Config == nil {
-				return configError{Field: "acme.dns.config", Err: errors.New("empty DNS provider config")}
+				return nil, configError{Field: "acme.dns.config", Err: errors.New("empty DNS provider config")}
 			}
 			var dnsProvider certmagic.DNSProvider
 			switch strings.ToLower(c.ACME.DNS.Name) {
@@ -1113,9 +1134,9 @@ func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
 			case "namedotcom":
 				// Dropped: upstream never released a libdns v1 compatible version,
 				// which the current certmagic requires.
-				return configError{Field: "acme.dns.name", Err: errors.New("namedotcom is no longer supported")}
+				return nil, configError{Field: "acme.dns.name", Err: errors.New("namedotcom is no longer supported")}
 			default:
-				return configError{Field: "acme.dns.name", Err: errors.New("unsupported DNS provider")}
+				return nil, configError{Field: "acme.dns.name", Err: errors.New("unsupported DNS provider")}
 			}
 			cmIssuer.DNS01Solver = &certmagic.DNS01Solver{
 				DNSManager: certmagic.DNSManager{
@@ -1129,7 +1150,7 @@ func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
 			cmIssuer.AltHTTPPort = c.ACME.AltHTTPPort
 			cmIssuer.AltTLSALPNPort = c.ACME.AltTLSALPNPort
 		default:
-			return configError{Field: "acme.type", Err: errors.New("unsupported ACME type")}
+			return nil, configError{Field: "acme.type", Err: errors.New("unsupported ACME type")}
 		}
 
 		cmCfg.Issuers = []certmagic.Issuer{cmIssuer}
@@ -1142,27 +1163,27 @@ func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
 		cmCfg = certmagic.New(cmCache, *cmCfg)
 
 		if len(c.ACME.Domains) == 0 {
-			return configError{Field: "acme.domains", Err: errors.New("empty domains")}
+			return nil, configError{Field: "acme.domains", Err: errors.New("empty domains")}
 		}
 		err := cmCfg.ManageSync(context.Background(), c.ACME.Domains)
 		if err != nil {
-			return configError{Field: "acme.domains", Err: err}
+			return nil, configError{Field: "acme.domains", Err: err}
 		}
 		hyConfig.TLSConfig.GetCertificate = cmCfg.GetCertificate
 	}
 	if c.ECH != nil {
 		if c.ECH.KeyPath == "" {
-			return configError{Field: "ech.keyPath", Err: errors.New("empty ECH key path")}
+			return nil, configError{Field: "ech.keyPath", Err: errors.New("empty ECH key path")}
 		}
 		keys, configList, err := utils.LoadECHKeys(c.ECH.KeyPath)
 		if err != nil {
-			return configError{Field: "ech.keyPath", Err: err}
+			return nil, configError{Field: "ech.keyPath", Err: err}
 		}
 		hyConfig.TLSConfig.ECHKeys = keys
 		logger.Info("ECH enabled, set the following config list on clients (tls.ech)",
 			zap.String("configList", base64.StdEncoding.EncodeToString(configList)))
 	}
-	return nil
+	return certLoader, nil
 }
 
 func genZeroSSLEAB(email string) (*acme.EAB, error) {
@@ -1510,11 +1531,36 @@ func (c *serverConfig) fillEventLogger(hyConfig *server.Config) error {
 	return nil
 }
 
+type localTLSReloader struct {
+	loader *utils.LocalCertificateLoader
+}
+
+func (r *localTLSReloader) ReloadTLS() (trafficlogger.TLSReloadResult, error) {
+	leaf, err := r.loader.Reload()
+	if err != nil {
+		return trafficlogger.TLSReloadResult{}, err
+	}
+	res := trafficlogger.TLSReloadResult{}
+	if leaf != nil {
+		res.FingerprintSHA256 = utils.FormatCertificateSHA256(leaf)
+		res.NotBefore = leaf.NotBefore.UTC()
+		res.NotAfter = leaf.NotAfter.UTC()
+	}
+	return res, nil
+}
+
 func (c *serverConfig) fillTrafficLogger(hyConfig *server.Config) error {
+	return c.fillTrafficLoggerWithTLS(hyConfig, nil)
+}
+
+func (c *serverConfig) fillTrafficLoggerWithTLS(hyConfig *server.Config, tlsCertLoader *utils.LocalCertificateLoader) error {
 	if c.TrafficStats.Listen != "" {
 		tss := trafficlogger.NewTrafficStatsServer(c.TrafficStats.Secret)
 		if reloader, ok := hyConfig.Authenticator.(trafficlogger.AuthReloader); ok {
 			tss.SetAuthReloader(reloader)
+		}
+		if tlsCertLoader != nil {
+			tss.SetTLSReloader(&localTLSReloader{loader: tlsCertLoader})
 		}
 		hyConfig.TrafficLogger = tss
 		if l, ok := hyConfig.EventLogger.(*serverLogger); ok {
@@ -1685,10 +1731,20 @@ func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
 
 // Config validates the fields and returns a ready-to-use Hysteria server config
 func (c *serverConfig) Config() (*server.Config, error) {
+	hyConfig, _, err := c.buildConfig()
+	return hyConfig, err
+}
+
+func (c *serverConfig) buildConfig() (*server.Config, *utils.LocalCertificateLoader, error) {
 	hyConfig := &server.Config{}
+	var tlsCertLoader *utils.LocalCertificateLoader
 	fillers := []func(*server.Config) error{
 		c.fillConn,
-		c.fillTLSConfig,
+		func(cfg *server.Config) error {
+			var err error
+			tlsCertLoader, err = c.fillTLSConfigWithLoader(cfg)
+			return err
+		},
 		c.fillQUICConfig,
 		c.fillRequestHook,
 		c.fillOutboundConfig,
@@ -1699,16 +1755,18 @@ func (c *serverConfig) Config() (*server.Config, error) {
 		c.fillUDPIdleTimeout,
 		c.fillAuthenticator,
 		c.fillEventLogger,
-		c.fillTrafficLogger,
+		func(cfg *server.Config) error {
+			return c.fillTrafficLoggerWithTLS(cfg, tlsCertLoader)
+		},
 		c.fillMasqHandler,
 	}
 	for _, f := range fillers {
 		if err := f(hyConfig); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	return hyConfig, nil
+	return hyConfig, tlsCertLoader, nil
 }
 
 func runServerCmd(cmd *cobra.Command, args []string) {
@@ -1724,7 +1782,7 @@ func runServer(v *viper.Viper) {
 	if err := v.Unmarshal(&config); err != nil {
 		logger.Fatal("failed to parse server config", zap.Error(err))
 	}
-	hyConfig, err := config.Config()
+	hyConfig, tlsCertLoader, err := config.buildConfig()
 	if err != nil {
 		logger.Fatal("failed to load server config", zap.Error(err))
 	}
@@ -1759,8 +1817,8 @@ func runServer(v *viper.Viper) {
 		go runCheckUpdateServer()
 	}
 
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
+	signalChan := make(chan os.Signal, 2)
+	signal.Notify(signalChan, append([]os.Signal{os.Interrupt, syscall.SIGTERM}, tlsReloadSignals()...)...)
 	defer signal.Stop(signalChan)
 
 	serveErrChan := make(chan error, 1)
@@ -1768,18 +1826,30 @@ func runServer(v *viper.Viper) {
 		serveErrChan <- s.Serve()
 	}()
 
-	select {
-	case <-signalChan:
-		logger.Info("received signal, shutting down gracefully")
-		if err := s.Close(); err != nil {
-			logger.Error("failed to shut down server cleanly", zap.Error(err))
-		}
-		if err := <-serveErrChan; err != nil {
-			logger.Info("server stopped", zap.Error(err))
-		}
-	case err := <-serveErrChan:
-		if err != nil {
-			logger.Fatal("failed to serve", zap.Error(err))
+	for {
+		select {
+		case sig := <-signalChan:
+			if isTLSReloadSignal(sig) {
+				if tlsCertLoader == nil {
+					logger.Info("received reload signal, but local TLS certificate is not configured")
+					continue
+				}
+				_, _ = tlsCertLoader.Reload()
+				continue
+			}
+			logger.Info("received signal, shutting down gracefully")
+			if err := s.Close(); err != nil {
+				logger.Error("failed to shut down server cleanly", zap.Error(err))
+			}
+			if err := <-serveErrChan; err != nil {
+				logger.Info("server stopped", zap.Error(err))
+			}
+			return
+		case err := <-serveErrChan:
+			if err != nil {
+				logger.Fatal("failed to serve", zap.Error(err))
+			}
+			return
 		}
 	}
 }

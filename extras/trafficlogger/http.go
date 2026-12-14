@@ -26,6 +26,7 @@ type TrafficStatsServer interface {
 	http.Handler
 	AccessRecorder
 	SetAuthReloader(AuthReloader)
+	SetTLSReloader(TLSReloader)
 }
 
 // AccessRecorder keeps per-connection events for GET /access, so consumers do
@@ -53,6 +54,16 @@ type AuthReloader interface {
 	Reload() (int, error)
 }
 
+type TLSReloadResult struct {
+	FingerprintSHA256 string    `json:"fingerprintSha256"`
+	NotBefore         time.Time `json:"notBefore"`
+	NotAfter          time.Time `json:"notAfter"`
+}
+
+type TLSReloader interface {
+	ReloadTLS() (TLSReloadResult, error)
+}
+
 func NewTrafficStatsServer(secret string) TrafficStatsServer {
 	return &trafficStatsServerImpl{
 		StatsMap:      make(map[string]*trafficStatsEntry),
@@ -71,6 +82,7 @@ type trafficStatsServerImpl struct {
 	ConnectionMap map[string]map[*trackedConnection]struct{}
 	Secret        string
 	AuthReloader  AuthReloader
+	TLSReloader   TLSReloader
 
 	accessMutex   sync.Mutex
 	accessRecords []AccessRecord
@@ -89,6 +101,12 @@ type trackedConnection struct {
 func (s *trafficStatsServerImpl) SetAuthReloader(reloader AuthReloader) {
 	s.Mutex.Lock()
 	s.AuthReloader = reloader
+	s.Mutex.Unlock()
+}
+
+func (s *trafficStatsServerImpl) SetTLSReloader(reloader TLSReloader) {
+	s.Mutex.Lock()
+	s.TLSReloader = reloader
 	s.Mutex.Unlock()
 }
 
@@ -210,7 +228,28 @@ func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		s.reloadAuth(w)
 		return
 	}
+	if r.Method == http.MethodPost && r.URL.Path == "/tls/reload" {
+		s.reloadTLS(w)
+		return
+	}
 	http.NotFound(w, r)
+}
+
+func (s *trafficStatsServerImpl) reloadTLS(w http.ResponseWriter) {
+	s.Mutex.RLock()
+	reloader := s.TLSReloader
+	s.Mutex.RUnlock()
+	if reloader == nil {
+		http.Error(w, "local TLS certificate is not configured", http.StatusNotFound)
+		return
+	}
+	result, err := reloader.ReloadTLS()
+	if err != nil {
+		http.Error(w, "failed to reload TLS certificate", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(result)
 }
 
 func (s *trafficStatsServerImpl) reloadAuth(w http.ResponseWriter) {
