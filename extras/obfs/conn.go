@@ -2,12 +2,19 @@ package obfs
 
 import (
 	"net"
+	"net/netip"
 	"sync"
 	"syscall"
 	"time"
 )
 
 const udpBufferSize = 2048 // QUIC packets are at most 1500 bytes long, so 2k should be more than enough
+
+var obfsWriteBufPool = sync.Pool{
+	New: func() any {
+		return new([udpBufferSize]byte)
+	},
+}
 
 // obfuscator wraps a per-packet, length-preserving cipher.
 // Obfuscate / Deobfuscate return the number of bytes written to out.
@@ -19,14 +26,20 @@ type obfuscator interface {
 
 var _ net.PacketConn = (*obfsPacketConn)(nil)
 
-type obfsPacketConn struct {
-	Conn net.PacketConn
-	Obfs obfuscator
+type obfsPeerEntry struct {
+	ap   netip.AddrPort
+	addr *net.UDPAddr
+}
 
-	readBuf    []byte
-	readMutex  sync.Mutex
-	writeBuf   []byte
-	writeMutex sync.Mutex
+type obfsPacketConn struct {
+	Conn   net.PacketConn
+	RawUDP *net.UDPConn
+	Obfs   obfuscator
+
+	readBuf   []byte
+	peerCache [16]obfsPeerEntry
+	peerNext  int
+	readMutex sync.Mutex
 }
 
 // udpLikePacketConn is the subset of *net.UDPConn methods that quic-go relies
@@ -54,11 +67,12 @@ type obfsPacketConnUDP struct {
 // ReadFrom and WriteTo are the number of original bytes, not after
 // obfuscation/deobfuscation.
 func wrapPacketConn(conn net.PacketConn, ob obfuscator) net.PacketConn {
+	rawUDP, _ := conn.(*net.UDPConn)
 	opc := &obfsPacketConn{
-		Conn:     conn,
-		Obfs:     ob,
-		readBuf:  make([]byte, udpBufferSize),
-		writeBuf: make([]byte, udpBufferSize),
+		Conn:    conn,
+		RawUDP:  rawUDP,
+		Obfs:    ob,
+		readBuf: make([]byte, udpBufferSize),
 	}
 	if udpConn, ok := conn.(udpLikePacketConn); ok {
 		return &obfsPacketConnUDP{
@@ -70,9 +84,41 @@ func wrapPacketConn(conn net.PacketConn, ob obfuscator) net.PacketConn {
 	}
 }
 
+func (c *obfsPacketConn) lookupPeerAddr(ap netip.AddrPort) *net.UDPAddr {
+	for i := range c.peerCache {
+		if c.peerCache[i].addr != nil && c.peerCache[i].ap == ap {
+			return c.peerCache[i].addr
+		}
+	}
+	ua := net.UDPAddrFromAddrPort(ap)
+	c.peerCache[c.peerNext] = obfsPeerEntry{ap: ap, addr: ua}
+	c.peerNext = (c.peerNext + 1) & (len(c.peerCache) - 1)
+	return ua
+}
+
 func (c *obfsPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	for {
 		c.readMutex.Lock()
+		if c.RawUDP != nil {
+			var ap netip.AddrPort
+			n, ap, err = c.RawUDP.ReadFromUDPAddrPort(c.readBuf)
+			if n <= 0 {
+				c.readMutex.Unlock()
+				if ap.IsValid() {
+					addr = c.lookupPeerAddr(ap)
+				}
+				return n, addr, err
+			}
+			n = c.Obfs.Deobfuscate(c.readBuf[:n], p)
+			if ap.IsValid() {
+				addr = c.lookupPeerAddr(ap)
+			}
+			c.readMutex.Unlock()
+			if n > 0 || err != nil {
+				return n, addr, err
+			}
+			continue
+		}
 		n, addr, err = c.Conn.ReadFrom(c.readBuf)
 		if n <= 0 {
 			c.readMutex.Unlock()
@@ -88,10 +134,22 @@ func (c *obfsPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *obfsPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	c.writeMutex.Lock()
-	nn := c.Obfs.Obfuscate(p, c.writeBuf)
-	_, err = c.Conn.WriteTo(c.writeBuf[:nn], addr)
-	c.writeMutex.Unlock()
+	bp := obfsWriteBufPool.Get().(*[udpBufferSize]byte)
+	nn := c.Obfs.Obfuscate(p, bp[:])
+	if c.RawUDP != nil {
+		if ua, ok := addr.(*net.UDPAddr); ok {
+			if ap := ua.AddrPort(); ap.IsValid() {
+				_, err = c.RawUDP.WriteToUDPAddrPort(bp[:nn], ap)
+				obfsWriteBufPool.Put(bp)
+				if err == nil {
+					n = len(p)
+				}
+				return n, err
+			}
+		}
+	}
+	_, err = c.Conn.WriteTo(bp[:nn], addr)
+	obfsWriteBufPool.Put(bp)
 	if err == nil {
 		n = len(p)
 	}

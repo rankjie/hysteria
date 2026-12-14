@@ -54,7 +54,8 @@ func (r *RingBuffer[T]) PopFront() T {
 	}
 	r.full = false
 	t := r.ring[r.headPos]
-	r.ring[r.headPos] = *new(T)
+	var zero T
+	r.ring[r.headPos] = zero
 	r.headPos++
 	if r.headPos == len(r.ring) {
 		r.headPos = 0
@@ -70,7 +71,10 @@ func (r *RingBuffer[T]) Offset(index int) *T {
 	if r.Empty() || index >= r.Len() {
 		panic("github.com/quic-go/quic-go/internal/utils/ringbuffer: offset from invalid index")
 	}
-	offset := (r.headPos + index) % len(r.ring)
+	offset := r.headPos + index
+	if n := len(r.ring); offset >= n {
+		offset -= n
+	}
 	return &r.ring[offset]
 }
 

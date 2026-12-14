@@ -16,6 +16,7 @@ import (
 type dohResolver struct {
 	Resolver *tinydoh.Resolver
 	Next     PluggableOutbound
+	acl      *aclEngine
 }
 
 func NewDoHResolver(addr string, timeout time.Duration, sni string, insecure bool, next PluggableOutbound) PluggableOutbound {
@@ -28,6 +29,7 @@ func NewDoHResolver(addr string, timeout time.Duration, sni string, insecure boo
 		ServerName:         sni,
 		InsecureSkipVerify: insecure,
 	}
+	aclOb, _ := next.(*aclEngine)
 	return &dohResolver{
 		Resolver: &tinydoh.Resolver{
 			URL: addr,
@@ -37,6 +39,7 @@ func NewDoHResolver(addr string, timeout time.Duration, sni string, insecure boo
 			},
 		},
 		Next: next,
+		acl:  aclOb,
 	}
 }
 
@@ -79,16 +82,25 @@ func (r *dohResolver) resolve(reqAddr *AddrEx) {
 }
 
 func (r *dohResolver) TCP(reqAddr *AddrEx) (net.Conn, error) {
+	if r.acl != nil {
+		return r.acl.tcpWithResolver(reqAddr, r.resolve, true)
+	}
 	r.resolve(reqAddr)
 	return r.Next.TCP(reqAddr)
 }
 
 func (r *dohResolver) UDP(reqAddr *AddrEx) (UDPConn, error) {
+	if r.acl != nil {
+		return r.acl.udpWithResolver(reqAddr, r.resolve, true)
+	}
 	r.resolve(reqAddr)
 	return r.Next.UDP(reqAddr)
 }
 
 func (r *dohResolver) CheckUDP(reqAddr *AddrEx) error {
+	if r.acl != nil {
+		return r.acl.checkUDPWithResolver(reqAddr, r.resolve)
+	}
 	r.resolve(reqAddr)
 	return r.Next.CheckUDP(reqAddr)
 }

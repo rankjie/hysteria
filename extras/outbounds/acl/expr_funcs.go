@@ -132,8 +132,18 @@ func exprMatcherOptions() []expr.Option {
 //   - rewrites the one-argument form f("x") into f("x", $env), which is
 //     equivalent to f("x", dst).
 type matcherVisitor struct {
-	Table *matcherTable
-	Err   string // First error found, if any
+	Table      *matcherTable
+	Err        string // First error found, if any
+	NeedsDstIP bool   // Whether any 1-arg matcher inspects destination IP addresses
+}
+
+func matcherNeedsDstIP(m hostMatcher) bool {
+	switch m.(type) {
+	case *allMatcher, *domainMatcher, *geositeMatcher:
+		return false
+	default:
+		return true
+	}
 }
 
 func (v *matcherVisitor) Visit(node *ast.Node) {
@@ -176,6 +186,9 @@ func (v *matcherVisitor) Visit(node *ast.Node) {
 	constant.SetLocation(lit.Location())
 	call.Arguments[0] = constant
 	if len(call.Arguments) == 1 {
+		if matcherNeedsDstIP(cm.Matcher) {
+			v.NeedsDstIP = true
+		}
 		// Pass the env pointer rather than dst: dst is a struct value, and
 		// passing it would copy it to the heap on every call.
 		env := &ast.IdentifierNode{Value: "$env"}
@@ -204,6 +217,10 @@ type usageVisitor struct {
 
 	clientIdents  int // Number of "client" identifiers
 	clientMembers int // Number of "client.ip" / "client.port" member accesses
+
+	dstIdents       int  // Number of "dst" identifiers
+	dstNonIPMembers int  // Number of "dst.host" / "dst.port" member accesses
+	hasDstIPAccess  bool // Direct "$env", "dst.ipv4", "dst.ipv6", or unknown dst member
 }
 
 func (v *usageVisitor) Visit(node *ast.Node) {
@@ -212,29 +229,49 @@ func (v *usageVisitor) Visit(node *ast.Node) {
 		switch n.Value {
 		case "$env":
 			v.Fields |= keyAll
+			v.hasDstIPAccess = true
 		case "auth":
 			v.Fields |= keyAuthID
 		case "client":
 			v.clientIdents++
+		case "dst":
+			v.dstIdents++
 		}
 	case *ast.MemberNode:
 		ident, ok := n.Node.(*ast.IdentifierNode)
-		if !ok || ident.Value != "client" {
+		if !ok {
 			return
 		}
 		prop, ok := n.Property.(*ast.StringNode)
 		if !ok {
+			if ident.Value == "dst" {
+				v.hasDstIPAccess = true
+			}
 			return
 		}
-		switch prop.Value {
-		case "ip":
-			v.Fields |= keyClientIP
-			v.clientMembers++
-		case "port":
-			v.Fields |= keyClientPort
-			v.clientMembers++
+		switch ident.Value {
+		case "client":
+			switch prop.Value {
+			case "ip":
+				v.Fields |= keyClientIP
+				v.clientMembers++
+			case "port":
+				v.Fields |= keyClientPort
+				v.clientMembers++
+			}
+		case "dst":
+			switch prop.Value {
+			case "host", "port":
+				v.dstNonIPMembers++
+			default:
+				v.hasDstIPAccess = true
+			}
 		}
 	}
+}
+
+func (v *usageVisitor) needsDstIP() bool {
+	return v.hasDstIPAccess || v.dstIdents > v.dstNonIPMembers
 }
 
 // fields returns the referenced fields once the whole expression has been visited.

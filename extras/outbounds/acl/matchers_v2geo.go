@@ -144,7 +144,7 @@ func (m *geositeMatcher) matchDomain(domain geositeDomain, host HostInfo) bool {
 		if host.Name == domain.Value {
 			return true
 		}
-		return strings.HasSuffix(host.Name, "."+domain.Value)
+		return hasDotSuffix(host.Name, domain.Value)
 	default:
 		return false
 	}

@@ -41,7 +41,7 @@ type WindowedFilterTime interface {
 type WindowedFilter[V WindowedFilterValue, T WindowedFilterTime] struct {
 	// Time length of window.
 	windowLength T
-	estimates    []entry[V, T]
+	estimates    [3]entry[V, T]
 	comparator   func(V, V) int
 }
 
@@ -75,7 +75,6 @@ func MinFilter[O constraints.Ordered](a, b O) int {
 func NewWindowedFilter[V WindowedFilterValue, T WindowedFilterTime](windowLength T, comparator func(V, V) int) *WindowedFilter[V, T] {
 	return &WindowedFilter[V, T]{
 		windowLength: windowLength,
-		estimates:    make([]entry[V, T], 3, 3),
 		comparator:   comparator,
 	}
 }
@@ -102,7 +101,8 @@ func (f *WindowedFilter[V, T]) GetThirdBest() V {
 func (f *WindowedFilter[V, T]) Update(newSample V, newTime T) {
 	// Reset all estimates if they have not yet been initialized, if new sample
 	// is a new best, or if the newest recorded estimate is too old.
-	if f.comparator(f.estimates[0].sample, *new(V)) == 0 ||
+	var zero V
+	if f.comparator(f.estimates[0].sample, zero) == 0 ||
 		f.comparator(newSample, f.estimates[0].sample) >= 0 ||
 		newTime-f.estimates[2].time > f.windowLength {
 		f.Reset(newSample, newTime)
@@ -158,5 +158,5 @@ func (f *WindowedFilter[V, T]) Reset(newSample V, newTime T) {
 }
 
 func (f *WindowedFilter[V, T]) Clear() {
-	f.estimates = make([]entry[V, T], 3, 3)
+	f.estimates = [3]entry[V, T]{}
 }

@@ -286,6 +286,19 @@ type TrafficLogger interface {
 	UntraceStream(stream HyStream)
 }
 
+// TrafficCounter is a per-user handle returned by TrafficLoggerCounter for
+// lock-free traffic accounting without per-chunk map lookups.
+type TrafficCounter interface {
+	Add(tx, rx uint64) (ok bool)
+}
+
+// TrafficLoggerCounter is an optional extension for traffic loggers that can
+// provide a reusable per-user TrafficCounter for an authenticated connection.
+// release must be idempotent and safe to call when the connection closes.
+type TrafficLoggerCounter interface {
+	AcquireTrafficCounter(id string) (counter TrafficCounter, release func())
+}
+
 // TrafficLoggerConnectionTracker is an optional extension for traffic loggers
 // that need to act on complete authenticated QUIC connections. The returned
 // function removes the connection from the tracker and must be safe to call
@@ -333,19 +346,19 @@ func (s StreamState) String() string {
 }
 
 type StreamStats struct {
-	State utils.Atomic[StreamState]
+	State utils.AtomicInt32[StreamState]
 
 	AuthID      string
 	ConnID      uint32
 	InitialTime time.Time
 
-	ReqAddr       utils.Atomic[string]
-	HookedReqAddr utils.Atomic[string]
+	ReqAddr       utils.AtomicString
+	HookedReqAddr utils.AtomicString
 
 	Tx atomic.Uint64
 	Rx atomic.Uint64
 
-	LastActiveTime utils.Atomic[time.Time]
+	LastActiveTime utils.AtomicTime
 }
 
 func (s *StreamStats) setHookedReqAddr(addr string) {

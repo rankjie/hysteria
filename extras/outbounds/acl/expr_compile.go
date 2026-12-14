@@ -9,8 +9,6 @@ import (
 
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/vm"
-
-	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 // Rule is a single ACL rule.
@@ -27,10 +25,19 @@ type CompiledRuleSet[O Outbound] interface {
 	Match(req *Request) (O, net.IP)
 }
 
+// LazyResolverRuleSet is an optional extension implemented by CompiledRuleSet
+// values that can defer destination DNS resolution until a rule actually
+// inspects destination IP addresses.
+type LazyResolverRuleSet[O Outbound] interface {
+	MatchWithResolver(req *Request, resolve func() (ipv4, ipv6 net.IP)) (O, net.IP)
+}
+
 type compiledRule[O Outbound] struct {
-	Outbound O
-	Program  *vm.Program // nil means always match
-	Hijack   net.IP
+	Outbound   O
+	Program    *vm.Program // nil means always match
+	FastMatch  *fastProgram
+	Hijack     net.IP
+	NeedsDstIP bool
 }
 
 type matchResult[O Outbound] struct {
@@ -50,10 +57,12 @@ type matchCacheKey struct {
 }
 
 type compiledRuleSetImpl[O Outbound] struct {
-	Rules  []compiledRule[O]
-	Fields keyFields // Optional fields included in the cache key
-	Cache  *lru.Cache[matchCacheKey, matchResult[O]]
-	VMPool sync.Pool
+	Rules       []compiledRule[O]
+	Fields      keyFields // Optional fields included in the cache key
+	Cache       *shardedLRUCache[matchResult[O]]
+	VMPool      sync.Pool
+	allFast     bool
+	firstIPRule int // Index of first rule with NeedsDstIP, or -1 if none
 }
 
 func ipToAddr(ip net.IP) netip.Addr {
@@ -62,19 +71,54 @@ func ipToAddr(ip net.IP) netip.Addr {
 }
 
 func (s *compiledRuleSetImpl[O]) Match(req *Request) (O, net.IP) {
-	r := *req
-	r.Host = normalizeHost(r.Host)
-	clientIP, clientPort := clientAddrPort(r.ClientAddr)
+	return s.MatchWithResolver(req, nil)
+}
+
+func (s *compiledRuleSetImpl[O]) MatchWithResolver(req *Request, resolve func() (net.IP, net.IP)) (O, net.IP) {
+	host := normalizeHost(req.Host)
+	ipv4, ipv6 := req.IPv4, req.IPv6
+
+	if s.allFast {
+		resolved := false
+		for i := range s.Rules {
+			rule := &s.Rules[i]
+			if rule.NeedsDstIP && !resolved && ipv4 == nil && ipv6 == nil && resolve != nil {
+				ipv4, ipv6 = resolve()
+				resolved = true
+			}
+			if rule.FastMatch == nil || rule.FastMatch.eval(req, host, ipv4, ipv6) {
+				return rule.Outbound, rule.Hijack
+			}
+		}
+		var zero O
+		return zero, nil
+	}
+
+	var clientIP netip.Addr
+	var clientPort uint16
+	if s.Fields&(keyClientIP|keyClientPort) != 0 {
+		clientIP, clientPort = clientAddrPort(req.ClientAddr)
+	}
+
+	// Defer DNS resolution when leading rules do not inspect destination IPs.
+	if resolve != nil && ipv4 == nil && ipv6 == nil && s.firstIPRule >= 0 {
+		if s.firstIPRule > 0 {
+			if res, matched := s.matchSlice(s.Rules[:s.firstIPRule], req, host, ipv4, ipv6, clientIP, clientPort); matched {
+				return res.Outbound, res.Hijack
+			}
+		}
+		ipv4, ipv6 = resolve()
+	}
 
 	key := matchCacheKey{
-		Proto: r.Proto,
-		Host:  r.Host,
-		Port:  r.Port,
-		IPv4:  ipToAddr(r.IPv4),
-		IPv6:  ipToAddr(r.IPv6),
+		Proto: req.Proto,
+		Host:  host,
+		Port:  req.Port,
+		IPv4:  ipToAddr(ipv4),
+		IPv6:  ipToAddr(ipv6),
 	}
 	if s.Fields&keyAuthID != 0 {
-		key.AuthID = r.AuthID
+		key.AuthID = req.AuthID
 	}
 	if s.Fields&keyClientIP != 0 {
 		key.ClientIP = clientIP
@@ -86,13 +130,13 @@ func (s *compiledRuleSetImpl[O]) Match(req *Request) (O, net.IP) {
 		return result.Outbound, result.Hijack
 	}
 
-	result := s.match(&r, clientIP, clientPort)
+	result, _ := s.matchSlice(s.Rules, req, host, ipv4, ipv6, clientIP, clientPort)
 	// No match should also be cached
 	s.Cache.Add(key, result)
 	return result.Outbound, result.Hijack
 }
 
-func (s *compiledRuleSetImpl[O]) match(r *Request, clientIP netip.Addr, clientPort uint16) matchResult[O] {
+func (s *compiledRuleSetImpl[O]) matchSlice(rules []compiledRule[O], req *Request, host string, ipv4, ipv6 net.IP, clientIP netip.Addr, clientPort uint16) (matchResult[O], bool) {
 	var env *Env
 	var machine *vm.VM
 	defer func() {
@@ -100,10 +144,19 @@ func (s *compiledRuleSetImpl[O]) match(r *Request, clientIP netip.Addr, clientPo
 			s.VMPool.Put(machine)
 		}
 	}()
-	for _, rule := range s.Rules {
-		if rule.Program != nil {
+	for i := range rules {
+		rule := &rules[i]
+		if rule.FastMatch != nil {
+			if !rule.FastMatch.eval(req, host, ipv4, ipv6) {
+				continue
+			}
+		} else if rule.Program != nil {
 			if env == nil {
-				env = newEnv(r, clientIP, clientPort)
+				r := *req
+				r.Host = host
+				r.IPv4 = ipv4
+				r.IPv6 = ipv6
+				env = newEnv(&r, clientIP, clientPort)
 				machine = s.VMPool.Get().(*vm.VM)
 			}
 			out, err := machine.Run(rule.Program, env)
@@ -113,9 +166,14 @@ func (s *compiledRuleSetImpl[O]) match(r *Request, clientIP netip.Addr, clientPo
 				continue
 			}
 		}
-		return matchResult[O]{rule.Outbound, rule.Hijack}
+		return matchResult[O]{rule.Outbound, rule.Hijack}, true
 	}
-	return matchResult[O]{}
+	return matchResult[O]{}, false
+}
+
+func (s *compiledRuleSetImpl[O]) match(r *Request, clientIP netip.Addr, clientPort uint16) matchResult[O] {
+	res, _ := s.matchSlice(s.Rules, r, r.Host, r.IPv4, r.IPv6, clientIP, clientPort)
+	return res
 }
 
 // Compile compiles rules into a CompiledRuleSet.
@@ -138,12 +196,16 @@ func Compile[O Outbound](rules []Rule, outbounds map[string]O,
 
 	var fields keyFields
 	compiledRules := make([]compiledRule[O], len(rules))
+	allFast := len(rules) <= maxFastUncachedCnt
+	firstIPRule := -1
 	for i, rule := range rules {
 		outbound, ok := outbounds[strings.ToLower(rule.Outbound)]
 		if !ok {
 			return nil, &CompilationError{rule.Source, fmt.Sprintf("outbound %s not found", rule.Outbound)}
 		}
 		var program *vm.Program
+		var fastMatch *fastProgram
+		needsDstIP := false
 		match := strings.TrimSpace(rule.Match)
 		if match != "" && match != "true" {
 			mv := &matcherVisitor{Table: table}
@@ -158,6 +220,15 @@ func Compile[O Outbound](rules []Rule, outbounds map[string]O,
 			}
 			program = p
 			fields |= uv.fields()
+			needsDstIP = uv.needsDstIP() || mv.NeedsDstIP
+			var cheap bool
+			fastMatch, cheap = compileFastProgram(p.Node())
+			if fastMatch == nil || !cheap {
+				allFast = false
+			}
+		}
+		if needsDstIP && firstIPRule == -1 {
+			firstIPRule = i
 		}
 		var hijack net.IP
 		if rule.Hijack != "" {
@@ -166,16 +237,24 @@ func Compile[O Outbound](rules []Rule, outbounds map[string]O,
 				return nil, &CompilationError{rule.Source, fmt.Sprintf("invalid hijack address (must be an IP address): %s", rule.Hijack)}
 			}
 		}
-		compiledRules[i] = compiledRule[O]{outbound, program, hijack}
+		compiledRules[i] = compiledRule[O]{
+			Outbound:   outbound,
+			Program:    program,
+			FastMatch:  fastMatch,
+			Hijack:     hijack,
+			NeedsDstIP: needsDstIP,
+		}
 	}
-	cache, err := lru.New[matchCacheKey, matchResult[O]](cacheSize)
+	cache, err := newShardedLRUCache[matchResult[O]](cacheSize)
 	if err != nil {
 		return nil, err
 	}
 	return &compiledRuleSetImpl[O]{
-		Rules:  compiledRules,
-		Fields: fields,
-		Cache:  cache,
-		VMPool: sync.Pool{New: func() any { return &vm.VM{} }},
+		Rules:       compiledRules,
+		Fields:      fields,
+		Cache:       cache,
+		VMPool:      sync.Pool{New: func() any { return &vm.VM{} }},
+		allFast:     allFast,
+		firstIPRule: firstIPRule,
 	}, nil
 }

@@ -1917,65 +1917,83 @@ func (l *serverLogger) Connect(addr net.Addr, id string, tx uint64) {
 	if l.access != nil {
 		l.access.RecordConnect(addr, id)
 	}
-	logger.Info("client connected", zap.String("addr", addr.String()), zap.String("id", id), zap.Uint64("tx", tx))
+	if ce := logger.Check(zap.InfoLevel, "client connected"); ce != nil {
+		ce.Write(zap.String("addr", addr.String()), zap.String("id", id), zap.Uint64("tx", tx))
+	}
 }
 
 func (l *serverLogger) Disconnect(addr net.Addr, id string, err error) {
-	logger.Info("client disconnected", zap.String("addr", addr.String()), zap.String("id", id), zap.Error(err))
+	if ce := logger.Check(zap.InfoLevel, "client disconnected"); ce != nil {
+		ce.Write(zap.String("addr", addr.String()), zap.String("id", id), zap.Error(err))
+	}
 }
 
 func (l *serverLogger) TCPRequest(addr net.Addr, id, reqAddr string) {
-	logger.Debug("TCP request", zap.String("addr", addr.String()), zap.String("id", id), zap.String("reqAddr", reqAddr))
+	if ce := logger.Check(zap.DebugLevel, "TCP request"); ce != nil {
+		ce.Write(zap.String("addr", addr.String()), zap.String("id", id), zap.String("reqAddr", reqAddr))
+	}
 }
 
 func (l *serverLogger) TCPError(addr net.Addr, id, reqAddr string, err error, upload, download uint64) {
 	if l.access != nil {
 		l.access.RecordTCP(addr, id, reqAddr, upload, download)
 	}
-	total := upload + download
 	if err == nil {
-		logger.Debug("TCP closed",
-			zap.String("addr", addr.String()),
-			zap.String("id", id),
-			zap.String("reqAddr", reqAddr),
-			zap.Uint64("total", total),
-			zap.Uint64("upload", upload),
-			zap.Uint64("download", download))
+		if ce := logger.Check(zap.DebugLevel, "TCP closed"); ce != nil {
+			ce.Write(
+				zap.String("addr", addr.String()),
+				zap.String("id", id),
+				zap.String("reqAddr", reqAddr),
+				zap.Uint64("total", upload+download),
+				zap.Uint64("upload", upload),
+				zap.Uint64("download", download),
+			)
+		}
 	} else {
-		logger.Warn("TCP error",
-			zap.String("addr", addr.String()),
-			zap.String("id", id),
-			zap.String("reqAddr", reqAddr),
-			zap.Error(err),
-			zap.Uint64("total", total),
-			zap.Uint64("upload", upload),
-			zap.Uint64("download", download))
+		if ce := logger.Check(zap.WarnLevel, "TCP error"); ce != nil {
+			ce.Write(
+				zap.String("addr", addr.String()),
+				zap.String("id", id),
+				zap.String("reqAddr", reqAddr),
+				zap.Error(err),
+				zap.Uint64("total", upload+download),
+				zap.Uint64("upload", upload),
+				zap.Uint64("download", download),
+			)
+		}
 	}
 }
 
 func (l *serverLogger) UDPRequest(addr net.Addr, id string, sessionID uint32, reqAddr string) {
-	logger.Debug("UDP request", zap.String("addr", addr.String()), zap.String("id", id), zap.Uint32("sessionID", sessionID), zap.String("reqAddr", reqAddr))
+	if ce := logger.Check(zap.DebugLevel, "UDP request"); ce != nil {
+		ce.Write(zap.String("addr", addr.String()), zap.String("id", id), zap.Uint32("sessionID", sessionID), zap.String("reqAddr", reqAddr))
+	}
 }
 
 func (l *serverLogger) UDPError(addr net.Addr, id string, sessionID uint32, err error, upload, download uint64) {
-	total := upload + download
 	if err == nil {
-		logger.Debug("UDP closed",
-			zap.String("addr", addr.String()),
-			zap.String("id", id),
-			zap.Uint32("sessionID", sessionID),
-			zap.Uint64("total", total),
-			zap.Uint64("upload", upload),
-			zap.Uint64("download", download))
+		if ce := logger.Check(zap.DebugLevel, "UDP closed"); ce != nil {
+			ce.Write(
+				zap.String("addr", addr.String()),
+				zap.String("id", id),
+				zap.Uint32("sessionID", sessionID),
+				zap.Uint64("total", upload+download),
+				zap.Uint64("upload", upload),
+				zap.Uint64("download", download),
+			)
+		}
 	} else {
-		logger.Warn("UDP error",
-			zap.String("addr", addr.String()),
-			zap.String("id", id),
-			zap.Uint32("sessionID", sessionID),
-			zap.Error(err),
-			zap.Uint64("total", total),
-			zap.Uint64("upload", upload),
-			zap.Uint64("download", download))
+		if ce := logger.Check(zap.WarnLevel, "UDP error"); ce != nil {
+			ce.Write(
+				zap.String("addr", addr.String()),
+				zap.String("id", id),
+				zap.Uint32("sessionID", sessionID),
+				zap.Error(err),
+				zap.Uint64("total", upload+download),
+				zap.Uint64("upload", upload),
+				zap.Uint64("download", download),
+			)
+		}
 	}
 }
 
@@ -1985,12 +2003,15 @@ type masqHandlerLogWrapper struct {
 }
 
 func (m *masqHandlerLogWrapper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	logger.Debug("masquerade request",
-		zap.String("addr", r.RemoteAddr),
-		zap.String("method", r.Method),
-		zap.String("host", r.Host),
-		zap.String("url", r.URL.String()),
-		zap.Bool("quic", m.QUIC))
+	if ce := logger.Check(zap.DebugLevel, "masquerade request"); ce != nil {
+		ce.Write(
+			zap.String("addr", r.RemoteAddr),
+			zap.String("method", r.Method),
+			zap.String("host", r.Host),
+			zap.String("url", r.URL.String()),
+			zap.Bool("quic", m.QUIC),
+		)
+	}
 	m.H.ServeHTTP(w, r)
 }
 

@@ -25,19 +25,23 @@ type standardResolver struct {
 	Addr   string
 	Client *dns.Client
 	Next   PluggableOutbound
+	acl    *aclEngine
 }
 
 func NewStandardResolverUDP(addr string, timeout time.Duration, next PluggableOutbound) PluggableOutbound {
+	aclOb, _ := next.(*aclEngine)
 	return &standardResolver{
 		Addr: addDefaultPort(addr),
 		Client: &dns.Client{
 			Timeout: timeoutOrDefault(timeout),
 		},
 		Next: next,
+		acl:  aclOb,
 	}
 }
 
 func NewStandardResolverTCP(addr string, timeout time.Duration, next PluggableOutbound) PluggableOutbound {
+	aclOb, _ := next.(*aclEngine)
 	return &standardResolver{
 		Addr: addDefaultPort(addr),
 		Client: &dns.Client{
@@ -45,10 +49,12 @@ func NewStandardResolverTCP(addr string, timeout time.Duration, next PluggableOu
 			Timeout: timeoutOrDefault(timeout),
 		},
 		Next: next,
+		acl:  aclOb,
 	}
 }
 
 func NewStandardResolverTLS(addr string, timeout time.Duration, sni string, insecure bool, next PluggableOutbound) PluggableOutbound {
+	aclOb, _ := next.(*aclEngine)
 	return &standardResolver{
 		Addr: addDefaultPortTLS(addr),
 		Client: &dns.Client{
@@ -60,6 +66,7 @@ func NewStandardResolverTLS(addr string, timeout time.Duration, sni string, inse
 			},
 		},
 		Next: next,
+		acl:  aclOb,
 	}
 }
 
@@ -249,16 +256,25 @@ func (r *standardResolver) resolve(reqAddr *AddrEx) {
 }
 
 func (r *standardResolver) TCP(reqAddr *AddrEx) (net.Conn, error) {
+	if r.acl != nil {
+		return r.acl.tcpWithResolver(reqAddr, r.resolve, true)
+	}
 	r.resolve(reqAddr)
 	return r.Next.TCP(reqAddr)
 }
 
 func (r *standardResolver) UDP(reqAddr *AddrEx) (UDPConn, error) {
+	if r.acl != nil {
+		return r.acl.udpWithResolver(reqAddr, r.resolve, true)
+	}
 	r.resolve(reqAddr)
 	return r.Next.UDP(reqAddr)
 }
 
 func (r *standardResolver) CheckUDP(reqAddr *AddrEx) error {
+	if r.acl != nil {
+		return r.acl.checkUDPWithResolver(reqAddr, r.resolve)
+	}
 	r.resolve(reqAddr)
 	return r.Next.CheckUDP(reqAddr)
 }

@@ -50,7 +50,22 @@ type Client struct {
 
 // normalizeHost lower-cases a host name or pattern and removes trailing dots.
 func normalizeHost(host string) string {
-	return strings.TrimRight(strings.ToLower(host), ".")
+	end := len(host)
+	for end > 0 && host[end-1] == '.' {
+		end--
+	}
+	hasUpperOrNonASCII := false
+	for i := 0; i < end; i++ {
+		b := host[i]
+		if b >= 0x80 || (b >= 'A' && b <= 'Z') {
+			hasUpperOrNonASCII = true
+			break
+		}
+	}
+	if !hasUpperOrNonASCII {
+		return host[:end]
+	}
+	return strings.TrimRight(strings.ToLower(host[:end]), ".")
 }
 
 func ipString(ip net.IP) string {

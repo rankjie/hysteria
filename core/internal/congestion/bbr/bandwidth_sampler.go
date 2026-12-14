@@ -45,8 +45,8 @@ func newSendTimeState(
 	totalBytesAcked congestion.ByteCount,
 	totalBytesLost congestion.ByteCount,
 	bytesInFlight congestion.ByteCount,
-) *sendTimeState {
-	return &sendTimeState{
+) sendTimeState {
+	return sendTimeState{
 		isValid:         true,
 		isAppLimited:    isAppLimited,
 		totalBytesSent:  totalBytesSent,
@@ -91,8 +91,8 @@ type bandwidthSample struct {
 	stateAtSend sendTimeState
 }
 
-func newBandwidthSample() *bandwidthSample {
-	return &bandwidthSample{
+func newBandwidthSample() bandwidthSample {
+	return bandwidthSample{
 		sendRate: infBandwidth,
 	}
 }
@@ -310,14 +310,14 @@ func newConnectionStateOnSentPacket(
 	size congestion.ByteCount,
 	bytesInFlight congestion.ByteCount,
 	sampler *bandwidthSampler,
-) *connectionStateOnSentPacket {
-	return &connectionStateOnSentPacket{
+) connectionStateOnSentPacket {
+	return connectionStateOnSentPacket{
 		sentTime:                        sentTime,
 		size:                            size,
 		totalBytesSentAtLastAckedPacket: sampler.totalBytesSentAtLastAckedPacket,
 		lastAckedPacketSentTime:         sampler.lastAckedPacketSentTime,
 		lastAckedPacketAckTime:          sampler.lastAckedPacketAckTime,
-		sendTimeState: *newSendTimeState(
+		sendTimeState: newSendTimeState(
 			sampler.isAppLimited,
 			sampler.totalBytesSent,
 			sampler.totalBytesAcked,
@@ -432,8 +432,8 @@ type congestionEventSample struct {
 	extraAcked congestion.ByteCount
 }
 
-func newCongestionEventSample() *congestionEventSample {
-	return &congestionEventSample{
+func newCongestionEventSample() congestionEventSample {
+	return congestionEventSample{
 		sampleRtt: infRTT,
 	}
 }
@@ -617,7 +617,7 @@ func (b *bandwidthSampler) OnCongestionEvent(
 	if len(ackedPackets) == 0 {
 		// Only populate send state for a loss-only event.
 		eventSample.lastPacketSendState = lastLostPacketSendState
-		return *eventSample
+		return eventSample
 	}
 
 	var lastAckedPacketSendState sendTimeState
@@ -671,7 +671,7 @@ func (b *bandwidthSampler) OnCongestionEvent(
 
 	eventSample.extraAcked = b.onAckEventEnd(min(estBandwidthUpperBound, maxBandwidth), isNewMaxBandwidth, roundTripCount)
 
-	return *eventSample
+	return eventSample
 }
 
 func (b *bandwidthSampler) OnPacketLost(packetNumber congestion.PacketNumber, bytesLost congestion.ByteCount) (s sendTimeState) {
@@ -764,7 +764,7 @@ func (b *bandwidthSampler) onPacketAcknowledged(ackTime monotime.Time, packetNum
 	b.lastAckedPacket = packetNumber
 	sentPacketPointer := b.connectionStateMap.GetEntry(packetNumber)
 	if sentPacketPointer == nil {
-		return *sample
+		return sample
 	}
 
 	// OnPacketAcknowledgedInner
@@ -792,7 +792,7 @@ func (b *bandwidthSampler) onPacketAcknowledged(ackTime monotime.Time, packetNum
 	// current packet was sent. In that case, there is no bandwidth sample to
 	// make.
 	if sentPacketPointer.lastAckedPacketSentTime.IsZero() {
-		return *sample
+		return sample
 	}
 
 	// Infinite rate indicates that the sampler is supposed to discard the
@@ -816,7 +816,7 @@ func (b *bandwidthSampler) onPacketAcknowledged(ackTime monotime.Time, packetNum
 	// always larger than the time of the previous packet, otherwise division by
 	// zero or integer underflow can occur.
 	if ackTime.Sub(a0.ackTime) <= 0 {
-		return *sample
+		return sample
 	}
 
 	ackRate := BandwidthFromDelta(b.totalBytesAcked-a0.totalBytesAcked, ackTime.Sub(a0.ackTime))
@@ -829,7 +829,7 @@ func (b *bandwidthSampler) onPacketAcknowledged(ackTime monotime.Time, packetNum
 	sample.sendRate = sendRate
 	sentPacketToSendTimeState(sentPacketPointer, &sample.stateAtSend)
 
-	return *sample
+	return sample
 }
 
 func (b *bandwidthSampler) onAckEventEnd(

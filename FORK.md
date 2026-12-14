@@ -26,6 +26,30 @@ Preserved fork behavior includes reloadable file authentication, upload/download
 usage logs, active-session kick tracking, lower per-connection memory usage, and
 stable-path CI artifact publishing. Control-plane RPC callers remain asynchronous.
 
+## Server hot-path optimizations
+
+Server traffic accounting, ACL evaluation, obfuscation, and packet I/O remove
+cross-core lock contention and per-packet heap allocations while preserving
+wire protocol compatibility and memory bounds:
+
+- `extras/trafficlogger`: 64-way sharded stats and stream maps with lock-free
+  per-connection atomic counters (`TrafficLoggerCounter`) and lock-free JSON
+  encoding on `/traffic?clear=1`.
+- `extras/outbounds/acl`: native allocation-free evaluator (`fastProgram`) for
+  common rules without cache locking, 32-way sharded LRU cache for GeoIP/GeoSite
+  and complex rules, and lazy DNS resolution so IP-independent rules (such as
+  `reject(all, udp/443)`) reject without DNS lookups.
+- `core/server`: lock-free UDP idle tracking, inline zero-slice fragmentation,
+  reusable UDP message parsing, adaptive 16 KiB to 64 KiB pooled TCP copy
+  buffers, zero-alloc `WriteMsgUDPAddrPort` / Darwin `ReadBatch` wrapper, and
+  allocation-free atomic `StreamStats`.
+- `core/internal/congestion/bbr`, `protocol`, `frag`: value-return BBR sampler
+  and ring-buffer paths, lock-free `math/rand/v2` padding, pooled TCP request/
+  response buffers, and reusable defragger slices.
+- `extras/obfs`, `extras/outbounds`: lock-free Salamander with SIMD `XORBytes`
+  and `UDPAddrPort` I/O, plus zero-alloc `stringUDPConn` direct UDP forwarding
+  and IP-literal resolver fast paths.
+
 ## Build identification
 
 `hysteria version` and `hysteria -v` print `PandaFan modified 2026-12-14`.

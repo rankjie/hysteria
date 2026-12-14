@@ -5,14 +5,15 @@ import (
 	crand "crypto/rand"
 	"crypto/tls"
 	"errors"
-	"math/rand"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
-	"github.com/apernet/quic-go/quicvarint"
 
 	"github.com/apernet/hysteria/core/v2/internal/congestion"
 	"github.com/apernet/hysteria/core/v2/internal/protocol"
@@ -23,6 +24,19 @@ const (
 	closeErrCodeOK                  = 0x100 // HTTP3 ErrCodeNoError
 	closeErrCodeTrafficLimitReached = 0x107 // HTTP3 ErrCodeExcessiveLoad
 )
+
+var _ = (*fastUDPConn)(nil)
+
+// cachedNetAddr wraps a net.Addr with a pre-formatted String() result to avoid
+// repeated IP/port string allocations on every TCP stream's logging/access events.
+type cachedNetAddr struct {
+	net.Addr
+	str string
+}
+
+func (a *cachedNetAddr) String() string {
+	return a.str
+}
 
 type Server interface {
 	Serve() error
@@ -65,7 +79,7 @@ func NewServer(config *Config) (Server, error) {
 		DisablePathManager:             true,
 	}
 	tr := &quic.Transport{
-		Conn:       config.Conn,
+		Conn:       wrapFastUDPConn(config.Conn),
 		DisableGSO: config.QUICConfig.DisableGSO,
 	}
 	// A nil key means quic-go never sends stateless resets. Clients then have to
@@ -136,7 +150,10 @@ func (s *serverImpl) handleClient(conn *quic.Conn) {
 		handler.unregisterAuth()
 	}
 	// If the client is authenticated, we need to log the disconnect event
-	if handler.authenticated {
+	if handler.authenticated.Load() {
+		if handler.releaseCounter != nil {
+			handler.releaseCounter()
+		}
 		if tl := s.config.TrafficLogger; tl != nil {
 			if handler.untrackConnection != nil {
 				handler.untrackConnection()
@@ -144,7 +161,7 @@ func (s *serverImpl) handleClient(conn *quic.Conn) {
 			tl.LogOnlineState(handler.authID, false)
 		}
 		if el := s.config.EventLogger; el != nil {
-			el.Disconnect(conn.RemoteAddr(), handler.authID, err)
+			el.Disconnect(handler.eventRemoteAddr(), handler.authID, err)
 		}
 	}
 	_ = conn.CloseWithError(closeErrCodeOK, "")
@@ -154,15 +171,24 @@ type h3sHandler struct {
 	config *Config
 	conn   *quic.Conn
 
-	authenticated     bool
+	authenticated     atomic.Bool
 	closed            bool
 	authMutex         sync.Mutex
 	authID            string
 	connID            uint32 // a random id for dump streams
+	remoteCache       atomic.Pointer[remoteSnapshot]
+	trafficCounter    TrafficCounter
+	releaseCounter    func()
 	untrackConnection func()
 	unregisterAuth    func()
 
 	udpSM *udpSessionManager // Only set after authentication
+}
+
+type remoteSnapshot struct {
+	raw     net.Addr
+	cached  *cachedNetAddr
+	reqInfo *RequestInfo
 }
 
 func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
@@ -173,6 +199,24 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 	}
 }
 
+func (h *h3sHandler) snapshotRemote() *remoteSnapshot {
+	raw := h.conn.RemoteAddr()
+	if snap := h.remoteCache.Load(); snap != nil && snap.raw == raw {
+		return snap
+	}
+	snap := &remoteSnapshot{
+		raw:     raw,
+		cached:  &cachedNetAddr{Addr: raw, str: raw.String()},
+		reqInfo: &RequestInfo{AuthID: h.authID, ClientAddr: raw},
+	}
+	h.remoteCache.Store(snap)
+	return snap
+}
+
+func (h *h3sHandler) eventRemoteAddr() net.Addr {
+	return h.snapshotRemote().cached
+}
+
 func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
 		h.authMutex.Lock()
@@ -180,7 +224,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.closed {
 			return
 		}
-		if h.authenticated {
+		if h.authenticated.Load() {
 			// Already authenticated
 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
 				UDPEnabled: !h.config.DisableUDP,
@@ -202,9 +246,13 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ok, id = h.config.Authenticator.Authenticate(h.conn.RemoteAddr(), authReq.Auth, actualTx)
 		}
 		if ok {
-			// Set authenticated flag
-			h.authenticated = true
+			// Populate per-connection metadata before publishing authenticated=true.
 			h.authID = id
+			snap := h.snapshotRemote()
+			if counterLogger, ok := h.config.TrafficLogger.(TrafficLoggerCounter); ok {
+				h.trafficCounter, h.releaseCounter = counterLogger.AcquireTrafficCounter(id)
+			}
+			h.authenticated.Store(true)
 			if h.config.IgnoreClientBandwidth {
 				// Ignore client bandwidth and use the configured congestion controller.
 				congestion.UseConfigured(h.conn, h.config.CongestionConfig.Type, h.config.CongestionConfig.BBRProfile)
@@ -240,23 +288,25 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				tl.LogOnlineState(id, true)
 			}
 			if el := h.config.EventLogger; el != nil {
-				el.Connect(h.conn.RemoteAddr(), id, actualTx)
+				el.Connect(snap.cached, id, actualTx)
 			}
 			// Initialize UDP session manager (if UDP is enabled)
 			// We use sync.Once to make sure that only one goroutine is started,
 			// as ServeHTTP may be called by multiple goroutines simultaneously
 			if !h.config.DisableUDP {
+				counter := h.trafficCounter
 				go func() {
 					sm := newUDPSessionManager(
 						&udpIOImpl{
-							Conn:          h.conn,
-							AuthID:        id,
-							TrafficLogger: h.config.TrafficLogger,
-							RequestHook:   h.config.RequestHook,
-							Outbound:      h.config.Outbound,
-							RequestInfo:   &RequestInfo{AuthID: id, ClientAddr: h.conn.RemoteAddr()},
+							Conn:           h.conn,
+							AuthID:         id,
+							TrafficLogger:  h.config.TrafficLogger,
+							TrafficCounter: counter,
+							RequestHook:    h.config.RequestHook,
+							Outbound:       h.config.Outbound,
+							Handler:        h,
 						},
-						&udpEventLoggerImpl{h.conn, id, h.config.EventLogger},
+						&udpEventLoggerImpl{Handler: h, AuthID: id, EventLogger: h.config.EventLogger},
 						h.config.UDPIdleTimeout,
 					)
 					h.udpSM = sm
@@ -274,10 +324,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *h3sHandler) ProxyStreamHijacker(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	h.authMutex.Lock()
-	authenticated := h.authenticated
-	h.authMutex.Unlock()
-	if err != nil || !authenticated {
+	if err != nil || !h.authenticated.Load() {
 		return false, nil
 	}
 
@@ -285,7 +332,7 @@ func (h *h3sHandler) ProxyStreamHijacker(ft http3.FrameType, stream *quic.Stream
 	case protocol.FrameTypeTCPRequest:
 		// StreamDispatcher only peeks the frame type. Consume it so ReadTCPRequest
 		// starts at address length, matching pre-upgrade StreamHijacker behavior.
-		if _, err := quicvarint.Read(quicvarint.NewReader(stream)); err != nil {
+		if _, err := protocol.ReadVarint(stream); err != nil {
 			return false, err
 		}
 		// Wraps the stream with QStream, which handles Close() properly
@@ -299,13 +346,14 @@ func (h *h3sHandler) ProxyStreamHijacker(ft http3.FrameType, stream *quic.Stream
 
 func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 	trafficLogger := h.config.TrafficLogger
+	now := time.Now()
 	streamStats := &StreamStats{
 		AuthID:      h.authID,
 		ConnID:      h.connID,
-		InitialTime: time.Now(),
+		InitialTime: now,
 	}
 	streamStats.State.Store(StreamStateInitial)
-	streamStats.LastActiveTime.Store(time.Now())
+	streamStats.LastActiveTime.Store(now)
 	defer func() {
 		streamStats.State.Store(StreamStateClosed)
 	}()
@@ -340,16 +388,14 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 			streamStats.setHookedReqAddr(reqAddr)
 		}
 	}
+	snap := h.snapshotRemote()
 	// Log the event
 	if h.config.EventLogger != nil {
-		h.config.EventLogger.TCPRequest(h.conn.RemoteAddr(), h.authID, reqAddr)
+		h.config.EventLogger.TCPRequest(snap.cached, h.authID, reqAddr)
 	}
 	// Dial target
 	streamStats.State.Store(StreamStateConnecting)
-	tConn, err := h.config.Outbound.TCP(&RequestInfo{
-		AuthID:     h.authID,
-		ClientAddr: h.conn.RemoteAddr(),
-	}, reqAddr)
+	tConn, err := h.config.Outbound.TCP(snap.reqInfo, reqAddr)
 	if err != nil {
 		if !hooked {
 			_ = protocol.WriteTCPResponse(stream, false, err.Error())
@@ -357,7 +403,7 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 		_ = stream.Close()
 		// Log the error
 		if h.config.EventLogger != nil {
-			h.config.EventLogger.TCPError(h.conn.RemoteAddr(), h.authID, reqAddr, err, 0, 0)
+			h.config.EventLogger.TCPError(snap.cached, h.authID, reqAddr, err, 0, 0)
 		}
 		return
 	}
@@ -372,7 +418,7 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 	}
 	// Start proxying
 	if trafficLogger != nil {
-		err = copyTwoWayEx(h.authID, stream, tConn, trafficLogger, streamStats)
+		err = copyTwoWayEx(h.authID, stream, tConn, trafficLogger, h.trafficCounter, streamStats)
 	} else {
 		// Use the fast path if no traffic logger is set
 		err = copyTwoWay(stream, tConn, streamStats)
@@ -380,7 +426,7 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 	if h.config.EventLogger != nil {
 		upload := streamStats.Tx.Load()
 		download := streamStats.Rx.Load()
-		h.config.EventLogger.TCPError(h.conn.RemoteAddr(), h.authID, reqAddr, err, upload, download)
+		h.config.EventLogger.TCPError(snap.cached, h.authID, reqAddr, err, upload, download)
 	}
 	// Cleanup
 	_ = tConn.Close()
@@ -402,49 +448,61 @@ func (h *h3sHandler) masqHandler(w http.ResponseWriter, r *http.Request) {
 
 // udpIOImpl is the IO implementation for udpSessionManager with TrafficLogger support
 type udpIOImpl struct {
-	Conn          *quic.Conn
-	AuthID        string
-	TrafficLogger TrafficLogger
-	RequestHook   RequestHook
-	Outbound      Outbound
-	RequestInfo   *RequestInfo
+	Conn           *quic.Conn
+	AuthID         string
+	TrafficLogger  TrafficLogger
+	TrafficCounter TrafficCounter
+	RequestHook    RequestHook
+	Outbound       Outbound
+	Handler        *h3sHandler
 
 	lastAddr string // Address of the last message received
 }
 
+func (io *udpIOImpl) logTraffic(tx, rx uint64) bool {
+	if io.TrafficCounter != nil {
+		return io.TrafficCounter.Add(tx, rx)
+	}
+	if io.TrafficLogger != nil {
+		return io.TrafficLogger.LogTraffic(io.AuthID, tx, rx)
+	}
+	return true
+}
+
 func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
+	m := &protocol.UDPMessage{}
+	if err := io.ReceiveMessageInto(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (io *udpIOImpl) ReceiveMessageInto(dst *protocol.UDPMessage) error {
 	for {
 		msg, err := io.Conn.ReceiveDatagram(context.Background())
 		if err != nil {
 			// Connection error, this will stop the session manager
-			return nil, err
+			return err
 		}
-		udpMsg, err := protocol.ParseUDPMessageReuseAddr(msg, io.lastAddr)
-		if err != nil {
+		if err := protocol.ParseUDPMessageInto(msg, dst, io.lastAddr); err != nil {
 			// Invalid message, this is fine - just wait for the next
 			continue
 		}
-		io.lastAddr = udpMsg.Addr
-		if io.TrafficLogger != nil {
-			ok := io.TrafficLogger.LogTraffic(io.AuthID, uint64(len(udpMsg.Data)), 0)
-			if !ok {
-				// TrafficLogger requested to disconnect the client
-				_ = io.Conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
-				return nil, errDisconnect
-			}
-		}
-		return udpMsg, nil
-	}
-}
-
-func (io *udpIOImpl) SendMessage(buf []byte, msg *protocol.UDPMessage) error {
-	if io.TrafficLogger != nil {
-		ok := io.TrafficLogger.LogTraffic(io.AuthID, 0, uint64(len(msg.Data)))
-		if !ok {
+		io.lastAddr = dst.Addr
+		if !io.logTraffic(uint64(len(dst.Data)), 0) {
 			// TrafficLogger requested to disconnect the client
 			_ = io.Conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
 			return errDisconnect
 		}
+		return nil
+	}
+}
+
+func (io *udpIOImpl) SendMessage(buf []byte, msg *protocol.UDPMessage) error {
+	if !io.logTraffic(0, uint64(len(msg.Data))) {
+		// TrafficLogger requested to disconnect the client
+		_ = io.Conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
+		return errDisconnect
 	}
 	msgN := msg.Serialize(buf)
 	if msgN < 0 {
@@ -462,28 +520,35 @@ func (io *udpIOImpl) Hook(packets [][]byte, reqAddr *string) (bool, error) {
 	}
 }
 
+func (io *udpIOImpl) requestInfo() *RequestInfo {
+	if io.Handler != nil {
+		return io.Handler.snapshotRemote().reqInfo
+	}
+	return &RequestInfo{AuthID: io.AuthID, ClientAddr: io.Conn.RemoteAddr()}
+}
+
 func (io *udpIOImpl) UDP(reqAddr string) (UDPConn, error) {
-	return io.Outbound.UDP(io.RequestInfo, reqAddr)
+	return io.Outbound.UDP(io.requestInfo(), reqAddr)
 }
 
 func (io *udpIOImpl) CheckUDP(reqAddr string) error {
-	return io.Outbound.CheckUDP(io.RequestInfo, reqAddr)
+	return io.Outbound.CheckUDP(io.requestInfo(), reqAddr)
 }
 
 type udpEventLoggerImpl struct {
-	Conn        *quic.Conn
+	Handler     *h3sHandler
 	AuthID      string
 	EventLogger EventLogger
 }
 
 func (l *udpEventLoggerImpl) New(sessionID uint32, reqAddr string) {
 	if l.EventLogger != nil {
-		l.EventLogger.UDPRequest(l.Conn.RemoteAddr(), l.AuthID, sessionID, reqAddr)
+		l.EventLogger.UDPRequest(l.Handler.eventRemoteAddr(), l.AuthID, sessionID, reqAddr)
 	}
 }
 
 func (l *udpEventLoggerImpl) Close(sessionID uint32, err error, upload, download uint64) {
 	if l.EventLogger != nil {
-		l.EventLogger.UDPError(l.Conn.RemoteAddr(), l.AuthID, sessionID, err, upload, download)
+		l.EventLogger.UDPError(l.Handler.eventRemoteAddr(), l.AuthID, sessionID, err, upload, download)
 	}
 }

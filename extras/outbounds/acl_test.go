@@ -107,3 +107,69 @@ func TestACLEngineAuthRouting(t *testing.T) {
 	_, err = engine.TCP(&AddrEx{Host: "example.com", Port: 443})
 	assert.NoError(t, err)
 }
+
+func TestACLEngineLazyResolver(t *testing.T) {
+	direct := &mockPluggableOutbound{}
+	obs := []OutboundEntry{{"direct", direct}}
+	rules, err := acl.TranslateText(`
+reject(all, udp/443)
+reject(127.0.0.1)
+direct(hijack.test, *, 8.8.8.8)
+`, "inline")
+	assert.NoError(t, err)
+	engine, err := NewACLEngine(rules, obs, nil)
+	assert.NoError(t, err)
+	aclOb := engine.(*aclEngine)
+
+	var resolveCalls int
+	fakeResolve := func(addr *AddrEx) {
+		resolveCalls++
+		if addr.Host == "local.rebind" {
+			addr.ResolveInfo = &ResolveInfo{IPv4: net.IP{127, 0, 0, 1}}
+		} else {
+			addr.ResolveInfo = &ResolveInfo{IPv4: net.IP{93, 184, 216, 34}}
+		}
+	}
+
+	// UDP/443 must reject without invoking the resolver.
+	err = aclOb.checkUDPWithResolver(&AddrEx{Host: "quic.invalid", Port: 443}, fakeResolve)
+	assert.ErrorIs(t, err, errRejected)
+	assert.Equal(t, 0, resolveCalls)
+
+	// SSRF target resolving to 127.0.0.1 must still resolve and reject.
+	_, err = aclOb.tcpWithResolver(&AddrEx{Host: "local.rebind", Port: 80}, fakeResolve, false)
+	assert.ErrorIs(t, err, errRejected)
+	assert.Equal(t, 1, resolveCalls)
+
+	// Hijack rule must rewrite Host/ResolveInfo without overwriting it even with alwaysResolveAllowed.
+	resolveCalls = 0
+	direct.EXPECT().TCP(&AddrEx{
+		Host:        "8.8.8.8",
+		Port:        443,
+		ResolveInfo: &ResolveInfo{IPv4: net.ParseIP("8.8.8.8").To4()},
+	}).Return(nil, nil).Once()
+	_, err = aclOb.tcpWithResolver(&AddrEx{Host: "hijack.test", Port: 443}, fakeResolve, true)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, resolveCalls)
+
+	// Custom resolver (alwaysResolveAllowed=true) with domain-only ACL still resolves allowed requests.
+	domRules, err := acl.TranslateText(`reject(blocked.test)`, "inline")
+	assert.NoError(t, err)
+	domEngine, err := NewACLEngine(domRules, obs, nil)
+	assert.NoError(t, err)
+	domACL := domEngine.(*aclEngine)
+
+	resolveCalls = 0
+	_, err = domACL.tcpWithResolver(&AddrEx{Host: "blocked.test", Port: 443}, fakeResolve, true)
+	assert.ErrorIs(t, err, errRejected)
+	assert.Equal(t, 0, resolveCalls)
+
+	direct.EXPECT().TCP(&AddrEx{
+		Host:        "allowed.test",
+		Port:        443,
+		ResolveInfo: &ResolveInfo{IPv4: net.IP{93, 184, 216, 34}},
+	}).Return(nil, nil).Once()
+	_, err = domACL.tcpWithResolver(&AddrEx{Host: "allowed.test", Port: 443}, fakeResolve, true)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, resolveCalls)
+}

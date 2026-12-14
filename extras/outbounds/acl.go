@@ -65,6 +65,10 @@ func outboundsToMap(outbounds []OutboundEntry) map[string]PluggableOutbound {
 }
 
 func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) PluggableOutbound {
+	return a.handleWithResolver(reqAddr, proto, nil, false)
+}
+
+func (a *aclEngine) handleWithResolver(reqAddr *AddrEx, proto acl.Protocol, resolve func(*AddrEx), alwaysResolveAllowed bool) PluggableOutbound {
 	req := acl.Request{
 		Proto: proto,
 		Host:  reqAddr.Host,
@@ -78,10 +82,31 @@ func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) PluggableOutboun
 		req.AuthID = reqAddr.Info.AuthID
 		req.ClientAddr = reqAddr.Info.ClientAddr
 	}
-	ob, hijackIP := a.RuleSet.Match(&req)
+	var ob PluggableOutbound
+	var hijackIP net.IP
+	if resolve != nil && reqAddr.ResolveInfo == nil {
+		if lazyRS, ok := a.RuleSet.(acl.LazyResolverRuleSet[PluggableOutbound]); ok {
+			ob, hijackIP = lazyRS.MatchWithResolver(&req, func() (net.IP, net.IP) {
+				resolve(reqAddr)
+				if reqAddr.ResolveInfo != nil {
+					return reqAddr.ResolveInfo.IPv4, reqAddr.ResolveInfo.IPv6
+				}
+				return nil, nil
+			})
+		} else {
+			resolve(reqAddr)
+			if reqAddr.ResolveInfo != nil {
+				req.IPv4 = reqAddr.ResolveInfo.IPv4
+				req.IPv6 = reqAddr.ResolveInfo.IPv6
+			}
+			ob, hijackIP = a.RuleSet.Match(&req)
+		}
+	} else {
+		ob, hijackIP = a.RuleSet.Match(&req)
+	}
 	if ob == nil {
 		// No match, use default outbound
-		return a.Default
+		ob = a.Default
 	}
 	if hijackIP != nil {
 		// We must rewrite both Host & ResolveInfo,
@@ -92,8 +117,29 @@ func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) PluggableOutboun
 		} else {
 			reqAddr.ResolveInfo = &ResolveInfo{IPv6: hijackIP}
 		}
+		return ob
+	}
+	if alwaysResolveAllowed && resolve != nil && reqAddr.ResolveInfo == nil {
+		if _, isReject := ob.(*aclRejectOutbound); !isReject {
+			resolve(reqAddr)
+		}
 	}
 	return ob
+}
+
+func (a *aclEngine) tcpWithResolver(reqAddr *AddrEx, resolve func(*AddrEx), alwaysResolveAllowed bool) (net.Conn, error) {
+	ob := a.handleWithResolver(reqAddr, acl.ProtocolTCP, resolve, alwaysResolveAllowed)
+	return ob.TCP(reqAddr)
+}
+
+func (a *aclEngine) udpWithResolver(reqAddr *AddrEx, resolve func(*AddrEx), alwaysResolveAllowed bool) (UDPConn, error) {
+	ob := a.handleWithResolver(reqAddr, acl.ProtocolUDP, resolve, alwaysResolveAllowed)
+	return ob.UDP(reqAddr)
+}
+
+func (a *aclEngine) checkUDPWithResolver(reqAddr *AddrEx, resolve func(*AddrEx)) error {
+	ob := a.handleWithResolver(reqAddr, acl.ProtocolUDP, resolve, false)
+	return ob.CheckUDP(reqAddr)
 }
 
 func (a *aclEngine) TCP(reqAddr *AddrEx) (net.Conn, error) {

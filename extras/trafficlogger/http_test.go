@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -182,4 +184,146 @@ func TestKickRunsDisconnectCallbacksOutsideTrackerLock(t *testing.T) {
 	if got := replacementDisconnects.Load(); got != 1 {
 		t.Fatalf("second kick disconnected replacement connection %d times, want 1", got)
 	}
+}
+
+func TestShardedTrafficStatsAccountingAndClear(t *testing.T) {
+	stats := NewTrafficStatsServer("secret")
+	counterLogger, ok := stats.(server.TrafficLoggerCounter)
+	if !ok {
+		t.Fatal("TrafficStatsServer does not implement TrafficLoggerCounter")
+	}
+
+	const (
+		numUsers   = 16
+		perGorIter = 2000
+		txStep     = 13
+		rxStep     = 29
+	)
+
+	totals := make(map[string]trafficStatsEntry)
+	var pollMu sync.Mutex
+	poll := func() {
+		req := httptest.NewRequest(http.MethodGet, "/traffic?clear=1", nil)
+		req.Header.Set("Authorization", "secret")
+		w := httptest.NewRecorder()
+		stats.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("/traffic?clear=1 status = %d", w.Code)
+			return
+		}
+		var snap map[string]trafficStatsEntry
+		if err := json.Unmarshal(w.Body.Bytes(), &snap); err != nil {
+			t.Errorf("unmarshal /traffic: %v", err)
+			return
+		}
+		pollMu.Lock()
+		for id, v := range snap {
+			cur := totals[id]
+			cur.Tx += v.Tx
+			cur.Rx += v.Rx
+			totals[id] = cur
+		}
+		pollMu.Unlock()
+	}
+
+	stopPoll := make(chan struct{})
+	var pollWG sync.WaitGroup
+	pollWG.Add(1)
+	go func() {
+		defer pollWG.Done()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			default:
+				poll()
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for u := range numUsers {
+		id := "user-" + strconv.Itoa(u)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			c, release := counterLogger.AcquireTrafficCounter(id)
+			defer release()
+			for range perGorIter {
+				c.Add(txStep, rxStep)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range perGorIter {
+				stats.LogTraffic(id, txStep, rxStep)
+			}
+		}()
+	}
+	wg.Wait()
+	close(stopPoll)
+	pollWG.Wait()
+	// Final drain + prune pass.
+	poll()
+	poll()
+
+	wantTx := uint64(2 * perGorIter * txStep)
+	wantRx := uint64(2 * perGorIter * rxStep)
+	for u := range numUsers {
+		id := "user-" + strconv.Itoa(u)
+		got := totals[id]
+		if got.Tx != wantTx || got.Rx != wantRx {
+			t.Fatalf("user %s traffic = %+v, want tx=%d rx=%d", id, got, wantTx, wantRx)
+		}
+	}
+
+	// After two clears with no active references, map entries should be pruned.
+	impl := stats.(*trafficStatsServerImpl)
+	remaining := 0
+	for i := range impl.statsShards {
+		impl.statsShards[i].mu.RLock()
+		remaining += len(impl.statsShards[i].m)
+		impl.statsShards[i].mu.RUnlock()
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 remaining unreferenced stats entries after prune, got %d", remaining)
+	}
+}
+
+func BenchmarkTrafficStatsLogTrafficParallel(b *testing.B) {
+	stats := NewTrafficStatsServer("secret")
+	users := make([]string, 64)
+	for i := range users {
+		users[i] = strconv.Itoa(i + 1)
+	}
+	var seq atomic.Uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		id := users[seq.Add(1)%uint64(len(users))]
+		for pb.Next() {
+			stats.LogTraffic(id, 16384, 0)
+		}
+	})
+}
+
+func BenchmarkTrafficStatsAcquireCounterParallel(b *testing.B) {
+	stats := NewTrafficStatsServer("secret")
+	cl := stats.(server.TrafficLoggerCounter)
+	users := make([]string, 64)
+	for i := range users {
+		users[i] = strconv.Itoa(i + 1)
+	}
+	var seq atomic.Uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		id := users[seq.Add(1)%uint64(len(users))]
+		c, release := cl.AcquireTrafficCounter(id)
+		defer release()
+		for pb.Next() {
+			c.Add(16384, 0)
+		}
+	})
 }

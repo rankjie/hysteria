@@ -184,6 +184,9 @@ func NewDirectOutboundBindToDevice(mode DirectOutboundMode, deviceName string) (
 // resolve is our built-in DNS resolver for handling the case when
 // AddrEx.ResolveInfo is nil.
 func (d *directOutbound) resolve(reqAddr *AddrEx) {
+	if tryParseIP(reqAddr) {
+		return
+	}
 	ips, err := net.LookupIP(reqAddr.Host)
 	if err != nil {
 		reqAddr.ResolveInfo = &ResolveInfo{Err: err}
@@ -304,12 +307,29 @@ type directOutboundUDPConn struct {
 type directOutboundUDPRead struct {
 	AddrPort netip.AddrPort
 	Host     string
+	AddrStr  string
 }
 
 type directOutboundUDPWrite struct {
 	Host     string
 	Port     uint16
+	Raw      string
 	AddrPort netip.AddrPort
+}
+
+func (u *directOutboundUDPConn) lookupRead(addrPort netip.AddrPort) *directOutboundUDPRead {
+	last := u.lastRead.Load()
+	if last == nil || last.AddrPort != addrPort {
+		// Same string as net.IP.String()
+		host := addrPort.Addr().Unmap().WithZone("").String()
+		last = &directOutboundUDPRead{
+			AddrPort: addrPort,
+			Host:     host,
+			AddrStr:  net.JoinHostPort(host, strconv.Itoa(int(addrPort.Port()))),
+		}
+		u.lastRead.Store(last)
+	}
+	return last
 }
 
 func (u *directOutboundUDPConn) ReadFrom(b []byte) (int, *AddrEx, error) {
@@ -317,19 +337,19 @@ func (u *directOutboundUDPConn) ReadFrom(b []byte) (int, *AddrEx, error) {
 	if !addrPort.IsValid() {
 		return n, nil, err
 	}
-	last := u.lastRead.Load()
-	if last == nil || last.AddrPort != addrPort {
-		last = &directOutboundUDPRead{
-			AddrPort: addrPort,
-			// Same string as net.IP.String()
-			Host: addrPort.Addr().Unmap().WithZone("").String(),
-		}
-		u.lastRead.Store(last)
-	}
+	last := u.lookupRead(addrPort)
 	return n, &AddrEx{
 		Host: last.Host,
 		Port: addrPort.Port(),
 	}, err
+}
+
+func (u *directOutboundUDPConn) ReadFromString(b []byte) (int, string, error) {
+	n, addrPort, err := u.UDPConn.ReadFromUDPAddrPort(b)
+	if !addrPort.IsValid() {
+		return n, "", err
+	}
+	return n, u.lookupRead(addrPort).AddrStr, err
 }
 
 func (u *directOutboundUDPConn) WriteTo(b []byte, addr *AddrEx) (int, error) {
@@ -349,22 +369,59 @@ func (u *directOutboundUDPConn) WriteTo(b []byte, addr *AddrEx) (int, error) {
 			u.directOutbound.resolve(addr)
 		}
 		var err error
-		if last, err = u.cacheWrite(addr); err != nil {
+		if last, err = u.cacheWrite(addr, ""); err != nil {
 			return 0, err
 		}
 	}
 	return u.UDPConn.WriteToUDPAddrPort(b, last.AddrPort)
 }
 
+func (u *directOutboundUDPConn) WriteToString(b []byte, addr string) (int, error) {
+	last := u.lastWrite.Load()
+	if last == nil || last.Raw != addr {
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			return 0, err
+		}
+		portUint, err := parsePortUint16(portStr)
+		if err != nil {
+			return 0, err
+		}
+		if last != nil && last.Host == host && last.Port == portUint {
+			updated := &directOutboundUDPWrite{
+				Host:     last.Host,
+				Port:     last.Port,
+				Raw:      addr,
+				AddrPort: last.AddrPort,
+			}
+			u.lastWrite.Store(updated)
+			last = updated
+		} else {
+			addrEx := AddrEx{Host: host, Port: portUint}
+			if !tryParseIP(&addrEx) {
+				u.directOutbound.resolve(&addrEx)
+			}
+			if last, err = u.cacheWrite(&addrEx, addr); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return u.UDPConn.WriteToUDPAddrPort(b, last.AddrPort)
+}
+
 // cacheWrite remembers the IP selected from addr.ResolveInfo as the write target of addr.
-func (u *directOutboundUDPConn) cacheWrite(addr *AddrEx) (*directOutboundUDPWrite, error) {
+func (u *directOutboundUDPConn) cacheWrite(addr *AddrEx, raw string) (*directOutboundUDPWrite, error) {
 	ip, err := u.selectIP(addr.ResolveInfo)
 	if err != nil {
 		return nil, err
 	}
+	if raw == "" {
+		raw = net.JoinHostPort(addr.Host, strconv.Itoa(int(addr.Port)))
+	}
 	last := &directOutboundUDPWrite{
 		Host:     addr.Host,
 		Port:     addr.Port,
+		Raw:      raw,
 		AddrPort: netip.AddrPortFrom(ipToNetipAddr(ip), addr.Port),
 	}
 	u.lastWrite.Store(last)
@@ -466,7 +523,7 @@ func (d *directOutbound) UDP(reqAddr *AddrEx) (UDPConn, error) {
 		}
 		if reqAddr.ResolveInfo != nil {
 			// Keep the answer of the resolver in the pipeline for the packets that follow
-			_, _ = conn.cacheWrite(reqAddr)
+			_, _ = conn.cacheWrite(reqAddr, "")
 		}
 		return conn, nil
 	} else {
@@ -552,7 +609,7 @@ func (d *directOutbound) UDP(reqAddr *AddrEx) (UDPConn, error) {
 			State:          state,
 		}
 		// Keep the address this socket was created for
-		_, _ = conn.cacheWrite(reqAddr)
+		_, _ = conn.cacheWrite(reqAddr, "")
 		return conn, nil
 	}
 }

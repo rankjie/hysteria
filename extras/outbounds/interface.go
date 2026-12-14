@@ -34,6 +34,15 @@ type UDPConn interface {
 	Close() error
 }
 
+// stringUDPConn is an optional fast-path interface implemented by UDPConn
+// implementations that can read and write "host:port" addresses directly
+// without allocating an intermediate AddrEx per packet.
+type stringUDPConn interface {
+	ReadFromString(b []byte) (int, string, error)
+	WriteToString(b []byte, addr string) (int, error)
+	Close() error
+}
+
 // AddrEx keeps both the original string representation of the address and
 // the resolved IP addresses from the resolver, if any.
 // The actual outbound implementations can choose to use either the string
@@ -111,7 +120,22 @@ func (a *PluggableOutboundAdapter) UDP(info *server.RequestInfo, reqAddr string)
 	if err != nil {
 		return nil, err
 	}
+	if fast, ok := conn.(stringUDPConn); ok {
+		return &stringUDPConnAdapter{stringUDPConn: fast}, nil
+	}
 	return &udpConnAdapter{UDPConn: conn}, nil
+}
+
+type stringUDPConnAdapter struct {
+	stringUDPConn
+}
+
+func (u *stringUDPConnAdapter) ReadFrom(b []byte) (int, string, error) {
+	return u.ReadFromString(b)
+}
+
+func (u *stringUDPConnAdapter) WriteTo(b []byte, addr string) (int, error) {
+	return u.WriteToString(b, addr)
 }
 
 func (a *PluggableOutboundAdapter) CheckUDP(info *server.RequestInfo, reqAddr string) error {

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/hysteria/core/v2/server"
@@ -17,6 +19,9 @@ import (
 
 const (
 	indexHTML = `<!DOCTYPE html><html lang="en"><head> <meta charset="UTF-8"> <meta name="viewport" content="width=device-width, initial-scale=1.0"> <title>Hysteria Traffic Stats API Server</title> <style>body{font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; padding: 0; background-color: #f4f4f4;}.container{padding: 20px; background-color: #fff; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1); border-radius: 5px;}</style></head><body> <div class="container"> <p>This is a Hysteria Traffic Stats API server.</p><p>Check the documentation for usage.</p></div></body></html>`
+
+	statsShardCount  = 64
+	streamShardCount = 64
 )
 
 // TrafficStatsServer implements both server.TrafficLogger and http.Handler
@@ -65,24 +70,71 @@ type TLSReloader interface {
 }
 
 func NewTrafficStatsServer(secret string) TrafficStatsServer {
-	return &trafficStatsServerImpl{
-		StatsMap:      make(map[string]*trafficStatsEntry),
+	s := &trafficStatsServerImpl{
 		OnlineMap:     make(map[string]int),
-		StreamMap:     make(map[server.HyStream]*server.StreamStats),
 		ConnectionMap: make(map[string]map[*trackedConnection]struct{}),
 		Secret:        secret,
 	}
+	for i := range s.statsShards {
+		s.statsShards[i].m = make(map[string]*atomicTrafficStatsEntry)
+	}
+	for i := range s.streamShards {
+		s.streamShards[i].m = make(map[server.HyStream]*server.StreamStats)
+	}
+	return s
+}
+
+var (
+	_ server.TrafficLogger                  = (*trafficStatsServerImpl)(nil)
+	_ server.TrafficLoggerConnectionTracker = (*trafficStatsServerImpl)(nil)
+	_ server.TrafficLoggerCounter           = (*trafficStatsServerImpl)(nil)
+)
+
+type statsShard struct {
+	mu sync.RWMutex
+	m  map[string]*atomicTrafficStatsEntry
+	_  [64 - 32]byte // reduce false sharing across adjacent shards
+}
+
+type streamShard struct {
+	mu sync.RWMutex
+	m  map[server.HyStream]*server.StreamStats
+	_  [64 - 32]byte
+}
+
+type atomicTrafficStatsEntry struct {
+	tx     atomic.Uint64
+	rx     atomic.Uint64
+	active atomic.Bool
+	refs   atomic.Int64
+}
+
+func (e *atomicTrafficStatsEntry) Add(tx, rx uint64) bool {
+	if tx > 0 {
+		e.tx.Add(tx)
+	}
+	if rx > 0 {
+		e.rx.Add(rx)
+	}
+	if !e.active.Load() {
+		e.active.Store(true)
+	}
+	return true
 }
 
 type trafficStatsServerImpl struct {
-	Mutex         sync.RWMutex
-	StatsMap      map[string]*trafficStatsEntry
-	OnlineMap     map[string]int
-	StreamMap     map[server.HyStream]*server.StreamStats
+	statsShards  [statsShardCount]statsShard
+	streamShards [streamShardCount]streamShard
+
+	onlineMu  sync.RWMutex
+	OnlineMap map[string]int
+
+	connMu        sync.Mutex
 	ConnectionMap map[string]map[*trackedConnection]struct{}
-	Secret        string
-	AuthReloader  AuthReloader
-	TLSReloader   TLSReloader
+
+	Secret       string
+	authReloader atomic.Pointer[AuthReloader]
+	tlsReloader  atomic.Pointer[TLSReloader]
 
 	accessMutex   sync.Mutex
 	accessRecords []AccessRecord
@@ -98,47 +150,106 @@ type trackedConnection struct {
 	disconnect func()
 }
 
+func hashString(s string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func streamShardIndex(stream server.HyStream) int {
+	v := reflect.ValueOf(stream)
+	if v.Kind() == reflect.Pointer {
+		p := uint64(v.Pointer())
+		return int((p ^ (p >> 12)) & (streamShardCount - 1))
+	}
+	return int(uint64(stream.StreamID()) & (streamShardCount - 1))
+}
+
 func (s *trafficStatsServerImpl) SetAuthReloader(reloader AuthReloader) {
-	s.Mutex.Lock()
-	s.AuthReloader = reloader
-	s.Mutex.Unlock()
+	if reloader == nil {
+		s.authReloader.Store(nil)
+		return
+	}
+	s.authReloader.Store(&reloader)
 }
 
 func (s *trafficStatsServerImpl) SetTLSReloader(reloader TLSReloader) {
-	s.Mutex.Lock()
-	s.TLSReloader = reloader
-	s.Mutex.Unlock()
+	if reloader == nil {
+		s.tlsReloader.Store(nil)
+		return
+	}
+	s.tlsReloader.Store(&reloader)
+}
+
+func (s *trafficStatsServerImpl) statsShardFor(id string) *statsShard {
+	return &s.statsShards[hashString(id)&(statsShardCount-1)]
+}
+
+func (s *trafficStatsServerImpl) AcquireTrafficCounter(id string) (server.TrafficCounter, func()) {
+	shard := s.statsShardFor(id)
+	shard.mu.RLock()
+	entry := shard.m[id]
+	if entry != nil {
+		entry.refs.Add(1)
+		shard.mu.RUnlock()
+		return entry, sync.OnceFunc(func() {
+			entry.refs.Add(-1)
+		})
+	}
+	shard.mu.RUnlock()
+
+	shard.mu.Lock()
+	entry = shard.m[id]
+	if entry == nil {
+		entry = &atomicTrafficStatsEntry{}
+		shard.m[id] = entry
+	}
+	entry.refs.Add(1)
+	shard.mu.Unlock()
+	return entry, sync.OnceFunc(func() {
+		entry.refs.Add(-1)
+	})
 }
 
 func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) (ok bool) {
-	s.Mutex.Lock()
-	defer s.Mutex.Unlock()
-
-	entry, ok := s.StatsMap[id]
-	if !ok {
-		entry = &trafficStatsEntry{}
-		s.StatsMap[id] = entry
+	shard := s.statsShardFor(id)
+	shard.mu.RLock()
+	entry := shard.m[id]
+	if entry != nil {
+		entry.Add(tx, rx)
+		shard.mu.RUnlock()
+		return true
 	}
-	entry.Tx += tx
-	entry.Rx += rx
+	shard.mu.RUnlock()
 
+	shard.mu.Lock()
+	entry = shard.m[id]
+	if entry == nil {
+		entry = &atomicTrafficStatsEntry{}
+		shard.m[id] = entry
+	}
+	entry.Add(tx, rx)
+	shard.mu.Unlock()
 	return true
 }
 
 func (s *trafficStatsServerImpl) TrackConnection(id string, disconnect func()) func() {
 	connection := &trackedConnection{disconnect: disconnect}
-	s.Mutex.Lock()
+	s.connMu.Lock()
 	connections := s.ConnectionMap[id]
 	if connections == nil {
 		connections = make(map[*trackedConnection]struct{})
 		s.ConnectionMap[id] = connections
 	}
 	connections[connection] = struct{}{}
-	s.Mutex.Unlock()
+	s.connMu.Unlock()
 
 	return sync.OnceFunc(func() {
-		s.Mutex.Lock()
-		defer s.Mutex.Unlock()
+		s.connMu.Lock()
+		defer s.connMu.Unlock()
 		connections := s.ConnectionMap[id]
 		delete(connections, connection)
 		if len(connections) == 0 {
@@ -149,8 +260,8 @@ func (s *trafficStatsServerImpl) TrackConnection(id string, disconnect func()) f
 
 // LogOnlineState updates the online state to the online map.
 func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
-	s.Mutex.Lock()
-	defer s.Mutex.Unlock()
+	s.onlineMu.Lock()
+	defer s.onlineMu.Unlock()
 
 	if online {
 		s.OnlineMap[id]++
@@ -163,17 +274,17 @@ func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
 }
 
 func (s *trafficStatsServerImpl) TraceStream(stream server.HyStream, stats *server.StreamStats) {
-	s.Mutex.Lock()
-	defer s.Mutex.Unlock()
-
-	s.StreamMap[stream] = stats
+	shard := &s.streamShards[streamShardIndex(stream)]
+	shard.mu.Lock()
+	shard.m[stream] = stats
+	shard.mu.Unlock()
 }
 
 func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
-	s.Mutex.Lock()
-	defer s.Mutex.Unlock()
-
-	delete(s.StreamMap, stream)
+	shard := &s.streamShards[streamShardIndex(stream)]
+	shard.mu.Lock()
+	delete(shard.m, stream)
+	shard.mu.Unlock()
 }
 
 func (s *trafficStatsServerImpl) RecordConnect(addr net.Addr, id string) {
@@ -236,14 +347,12 @@ func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *trafficStatsServerImpl) reloadTLS(w http.ResponseWriter) {
-	s.Mutex.RLock()
-	reloader := s.TLSReloader
-	s.Mutex.RUnlock()
-	if reloader == nil {
+	rp := s.tlsReloader.Load()
+	if rp == nil || *rp == nil {
 		http.Error(w, "local TLS certificate is not configured", http.StatusNotFound)
 		return
 	}
-	result, err := reloader.ReloadTLS()
+	result, err := (*rp).ReloadTLS()
 	if err != nil {
 		http.Error(w, "failed to reload TLS certificate", http.StatusInternalServerError)
 		return
@@ -253,14 +362,12 @@ func (s *trafficStatsServerImpl) reloadTLS(w http.ResponseWriter) {
 }
 
 func (s *trafficStatsServerImpl) reloadAuth(w http.ResponseWriter) {
-	s.Mutex.RLock()
-	reloader := s.AuthReloader
-	s.Mutex.RUnlock()
-	if reloader == nil {
+	rp := s.authReloader.Load()
+	if rp == nil || *rp == nil {
 		http.Error(w, "file authentication is not configured", http.StatusNotFound)
 		return
 	}
-	count, err := reloader.Reload()
+	count, err := (*rp).Reload()
 	if err != nil {
 		http.Error(w, "failed to reload authentication snapshot", http.StatusInternalServerError)
 		return
@@ -273,18 +380,43 @@ func (s *trafficStatsServerImpl) reloadAuth(w http.ResponseWriter) {
 
 func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request) {
 	bClear, _ := strconv.ParseBool(r.URL.Query().Get("clear"))
-	var jb []byte
-	var err error
-	if bClear {
-		s.Mutex.Lock()
-		jb, err = json.Marshal(s.StatsMap)
-		s.StatsMap = make(map[string]*trafficStatsEntry)
-		s.Mutex.Unlock()
-	} else {
-		s.Mutex.RLock()
-		jb, err = json.Marshal(s.StatsMap)
-		s.Mutex.RUnlock()
+	snapshot := make(map[string]trafficStatsEntry)
+	var pruneIDs []string
+	for i := range s.statsShards {
+		shard := &s.statsShards[i]
+		pruneIDs = pruneIDs[:0]
+		shard.mu.RLock()
+		for id, entry := range shard.m {
+			var tx, rx uint64
+			var active bool
+			if bClear {
+				active = entry.active.Swap(false)
+				tx = entry.tx.Swap(0)
+				rx = entry.rx.Swap(0)
+				if !active && tx == 0 && rx == 0 && entry.refs.Load() == 0 {
+					pruneIDs = append(pruneIDs, id)
+				}
+			} else {
+				tx = entry.tx.Load()
+				rx = entry.rx.Load()
+				active = entry.active.Load()
+			}
+			if active || tx > 0 || rx > 0 {
+				snapshot[id] = trafficStatsEntry{Tx: tx, Rx: rx}
+			}
+		}
+		shard.mu.RUnlock()
+		if len(pruneIDs) > 0 {
+			shard.mu.Lock()
+			for _, id := range pruneIDs {
+				if entry, ok := shard.m[id]; ok && entry.refs.Load() == 0 && !entry.active.Load() && entry.tx.Load() == 0 && entry.rx.Load() == 0 {
+					delete(shard.m, id)
+				}
+			}
+			shard.mu.Unlock()
+		}
 	}
+	jb, err := json.Marshal(snapshot)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -318,10 +450,9 @@ func (s *trafficStatsServerImpl) getAccess(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Request) {
-	s.Mutex.RLock()
-	defer s.Mutex.RUnlock()
-
+	s.onlineMu.RLock()
 	jb, err := json.Marshal(s.OnlineMap)
+	s.onlineMu.RUnlock()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -401,16 +532,17 @@ func (e *dumpStreamEntry) String() string {
 }
 
 func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.Request) {
-	var entries []dumpStreamEntry
-
-	s.Mutex.RLock()
-	entries = make([]dumpStreamEntry, len(s.StreamMap))
-	index := 0
-	for stream, stats := range s.StreamMap {
-		entries[index].fromStreamStats(stream, stats)
-		index++
+	entries := make([]dumpStreamEntry, 0, 64)
+	for i := range s.streamShards {
+		shard := &s.streamShards[i]
+		shard.mu.RLock()
+		for stream, stats := range shard.m {
+			var entry dumpStreamEntry
+			entry.fromStreamStats(stream, stats)
+			entries = append(entries, entry)
+		}
+		shard.mu.RUnlock()
 	}
-	s.Mutex.RUnlock()
 
 	slices.SortFunc(entries, func(lhs, rhs dumpStreamEntry) int {
 		if ret := cmp.Compare(lhs.Auth, rhs.Auth); ret != 0 {
@@ -458,14 +590,14 @@ func (s *trafficStatsServerImpl) kick(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var disconnects []func()
-	s.Mutex.Lock()
+	s.connMu.Lock()
 	for _, id := range ids {
 		for connection := range s.ConnectionMap[id] {
 			disconnects = append(disconnects, connection.disconnect)
 		}
 		delete(s.ConnectionMap, id)
 	}
-	s.Mutex.Unlock()
+	s.connMu.Unlock()
 	for _, disconnect := range disconnects {
 		disconnect()
 	}

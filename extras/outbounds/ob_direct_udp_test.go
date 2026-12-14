@@ -171,3 +171,53 @@ func TestDirectOutboundUDPReusesResolverResult(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []byte("r"), buf[:n])
 }
+
+func TestDirectOutboundUDPStringFastPath(t *testing.T) {
+	ob := NewDirectOutboundSimple(DirectOutboundModeAuto)
+	adapter := &PluggableOutboundAdapter{PluggableOutbound: ob}
+
+	peer4, port4 := udpTestPeer(t, "udp4", "127.0.0.1:0")
+	peer6, port6 := udpTestPeer(t, "udp6", "[::1]:0")
+	addr4 := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port4)))
+	addr6 := net.JoinHostPort("::1", strconv.Itoa(int(port6)))
+
+	uConn, err := adapter.UDP(nil, addr4)
+	require.NoError(t, err)
+	defer uConn.Close()
+	_, isFast := uConn.(*stringUDPConnAdapter)
+	assert.True(t, isFast, "expected PluggableOutboundAdapter.UDP to use stringUDPConn fast path for directOutbound")
+
+	buf := make([]byte, 128)
+	for _, tc := range []struct {
+		peer *net.UDPConn
+		addr string
+	}{
+		{peer4, addr4},
+		{peer4, addr4},
+		{peer6, addr6},
+		{peer6, addr6},
+		{peer4, addr4},
+	} {
+		n, err := uConn.WriteTo([]byte("ping"), tc.addr)
+		require.NoError(t, err)
+		assert.Equal(t, 4, n)
+		rn, from, err := tc.peer.ReadFrom(buf)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("ping"), buf[:rn])
+
+		_, err = tc.peer.WriteTo([]byte("pong"), from)
+		require.NoError(t, err)
+		rn, fromStr, err := uConn.ReadFrom(buf)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("pong"), buf[:rn])
+		assert.Equal(t, tc.addr, fromStr)
+	}
+
+	// Invalid addresses fail without clobbering the cached peer.
+	_, err = uConn.WriteTo([]byte("bad"), "no-port")
+	assert.Error(t, err)
+	_, err = uConn.WriteTo([]byte("bad"), "127.0.0.1:99999")
+	assert.Error(t, err)
+	_, err = uConn.WriteTo([]byte("ok"), addr4)
+	require.NoError(t, err)
+}
