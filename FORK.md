@@ -56,6 +56,10 @@ wire protocol compatibility and memory bounds:
   slice allocations, reuses `ackedPacketsInfo`/`lostPacketsInfo` slices, caches
   `StreamFrame.PutBackFunc`, adds an in-order `frameSorter` fast path, and
   stores 1-2 frames inline inside pooled `ackhandler.packet` structs.
+  Its HTTP/3 server also keeps the connection when a client ends its control
+  stream after SETTINGS. PandaCore before 1.9.6 does this right after
+  authentication; upstream closes such sessions with
+  `H3_CLOSED_CRITICAL_STREAM` (0x104).
 
 ## Build identification
 
