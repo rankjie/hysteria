@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
+	github.com/quic-go/qpack v0.6.0
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/goleak v1.3.0
 	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc
@@ -14,7 +15,6 @@ require (
 require (
 	github.com/andybalholm/brotli v1.1.0 // indirect
 	github.com/klauspost/compress v1.17.9 // indirect
-	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/stretchr/objx v0.5.3 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
@@ -23,4 +23,4 @@ require (
 	golang.org/x/text v0.40.0 // indirect
 )
 
-replace github.com/apernet/quic-go => github.com/rankjie/quic-go v0.65.1-0.20261214105050-9299b1afb6c7
+replace github.com/apernet/quic-go => github.com/rankjie/quic-go v0.65.1-0.20261214211947-7a14b713e73f

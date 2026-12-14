@@ -102,4 +102,4 @@ replace github.com/apernet/hysteria/core/v2 => ../core
 
 replace github.com/apernet/hysteria/extras/v2 => ../extras
 
-replace github.com/apernet/quic-go => github.com/rankjie/quic-go v0.65.1-0.20261214105050-9299b1afb6c7
+replace github.com/apernet/quic-go => github.com/rankjie/quic-go v0.65.1-0.20261214211947-7a14b713e73f
