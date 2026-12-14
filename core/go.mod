@@ -22,3 +22,5 @@ require (
 	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/text v0.40.0 // indirect
 )
+
+replace github.com/apernet/quic-go => github.com/rankjie/quic-go v0.65.1-0.20261214105050-9299b1afb6c7

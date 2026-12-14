@@ -49,6 +49,13 @@ wire protocol compatibility and memory bounds:
 - `extras/obfs`, `extras/outbounds`: lock-free Salamander with SIMD `XORBytes`
   and `UDPAddrPort` I/O, plus zero-alloc `stringUDPConn` direct UDP forwarding
   and IP-literal resolver fast paths.
+- `github.com/rankjie/quic-go` (branch `v0.65.0-mod-rename-pandafan`, replacing
+  `github.com/apernet/quic-go`): skips `ChangeRemoteAddr` work when the peer
+  address and local `packetInfo` are unchanged under `DisablePathManager: true`,
+  preserves spare OOB capacity across port hops, removes per-packet ECN/GSO OOB
+  slice allocations, reuses `ackedPacketsInfo`/`lostPacketsInfo` slices, caches
+  `StreamFrame.PutBackFunc`, adds an in-order `frameSorter` fast path, and
+  stores 1-2 frames inline inside pooled `ackhandler.packet` structs.
 
 ## Build identification
 
