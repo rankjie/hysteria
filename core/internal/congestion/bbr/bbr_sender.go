@@ -461,6 +461,11 @@ func (b *bbrSender) OnPacketSent(
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight
 
+	// quic-go already counted this ACK-eliciting packet. The sampler
+	// needs the previous flight size to recognize the first send after idle.
+	if isRetransmittable {
+		bytesInFlight -= bytes
+	}
 	if bytesInFlight == 0 {
 		b.exitingQuiescence = true
 	}
@@ -555,8 +560,6 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	// packet in lost_packets.
 	var lastPacketSendState sendTimeState
 
-	b.maybeAppLimited(priorInFlight)
-
 	// Update bytesInFlight
 	b.bytesInFlight = priorInFlight
 	for _, p := range ackedPackets {
@@ -564,6 +567,16 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	}
 	for _, p := range lostPackets {
 		b.bytesInFlight -= p.BytesLost
+	}
+
+	// A single ACK can drain a whole response. Counting those bytes
+	// toward the next flight can make STARTUP mistake the application's
+	// response rate for link capacity. Loss and a full window can also
+	// drain the flight, so keep the pre-ACK estimate in those cases.
+	if b.mode == bbrModeStartup && len(lostPackets) == 0 && b.CanSend(priorInFlight) {
+		b.maybeAppLimited(b.bytesInFlight)
+	} else {
+		b.maybeAppLimited(priorInFlight)
 	}
 
 	if len(ackedPackets) != 0 {

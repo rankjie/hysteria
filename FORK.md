@@ -61,6 +61,16 @@ wire protocol compatibility and memory bounds:
   authentication; upstream closes such sessions with
   `H3_CLOSED_CRITICAL_STREAM` (0x104).
 
+## BBR startup
+
+The server and Go client share the BBR sender. During startup, a sequence of
+small responses can leave the connection well below capacity. If the sender
+had room in the congestion window and ACK processing detects no loss, BBR uses
+the remaining bytes in flight to detect application-limited traffic. This
+keeps a later bulk transfer on the same connection eligible for rapid growth.
+The bandwidth sampler also accounts for quic-go including the current packet
+in the send callback's byte count.
+
 ## Build identification
 
 `hysteria version` and `hysteria -v` print `PandaFan modified 2026-12-14`.

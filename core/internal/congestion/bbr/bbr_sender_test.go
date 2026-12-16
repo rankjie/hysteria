@@ -2,10 +2,111 @@ package bbr
 
 import (
 	"testing"
+	"time"
 
 	"github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/monotime"
 	"github.com/stretchr/testify/require"
 )
+
+type fixedRTT struct {
+	congestion.RTTStatsProvider
+	rtt time.Duration
+}
+
+func (r fixedRTT) MinRTT() time.Duration { return r.rtt }
+
+func TestStartupBeforeBulkDownload(t *testing.T) {
+	const (
+		mss          = 1400
+		rtt          = 360 * time.Millisecond
+		burstPackets = 6
+	)
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+	}{
+		{"request_response", rtt},
+		{"continuous_small_transfers", 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewBbrSender(DefaultClock{}, mss, ProfileStandard)
+			b.SetRTTStatsProvider(fixedRTT{rtt: rtt})
+			start := monotime.Now()
+			var sent, acked congestion.PacketNumber
+			var flight congestion.ByteCount
+			// Each small response fits in one burst. With overlapping
+			// responses the pipe never empties, even on an idle link.
+			for elapsed := time.Duration(0); elapsed < 7*time.Second; elapsed += 20 * time.Millisecond {
+				now := start.Add(elapsed)
+				if elapsed >= rtt && (elapsed-rtt)%tc.interval == 0 {
+					var acks [burstPackets]congestion.AckedPacketInfo
+					for i := range acks {
+						acked++
+						acks[i] = congestion.AckedPacketInfo{PacketNumber: acked, BytesAcked: mss}
+					}
+					b.OnCongestionEventEx(flight, now, acks[:], nil)
+					flight -= mss * burstPackets
+					require.True(t, b.InSlowStart(), "startup ended at %s with only small responses", elapsed)
+				}
+				if elapsed%tc.interval == 0 {
+					for range burstPackets {
+						sent++
+						flight += mss
+						b.OnPacketSent(now, flight, sent, mss, true)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestStartupExitsOnSaturatedLink(t *testing.T) {
+	const (
+		mss = 1400
+		rtt = 20 * time.Millisecond
+	)
+	b := NewBbrSender(DefaultClock{}, mss, ProfileStandard)
+	b.SetRTTStatsProvider(fixedRTT{rtt: rtt})
+	start := monotime.Now()
+	var sent, acked congestion.PacketNumber
+	var flight congestion.ByteCount
+	// Keep a backlog at the sender. The link delivers one packet per ms.
+	for elapsed := time.Duration(0); elapsed < time.Second && b.InSlowStart(); elapsed += time.Millisecond {
+		now := start.Add(elapsed)
+		if elapsed >= rtt && sent > acked {
+			acked++
+			b.OnCongestionEventEx(flight, now, []congestion.AckedPacketInfo{{PacketNumber: acked, BytesAcked: mss}}, nil)
+			flight -= mss
+		}
+		for b.CanSend(flight) && b.HasPacingBudget(now) {
+			sent++
+			flight += mss
+			b.OnPacketSent(now, flight, sent, mss, true)
+		}
+	}
+	require.False(t, b.InSlowStart())
+	capacity := BandwidthFromDelta(mss, time.Millisecond)
+	require.InDelta(t, float64(capacity), float64(b.bandwidthEstimate()), 0.05*float64(capacity))
+}
+
+func TestSamplerFirstFlight(t *testing.T) {
+	const (
+		mss = 1400
+		rtt = 100 * time.Millisecond
+	)
+	b := NewBbrSender(DefaultClock{}, mss, ProfileStandard)
+	b.SetRTTStatsProvider(fixedRTT{rtt: rtt})
+	now := monotime.Now()
+	// quic-go includes the new packet in bytesInFlight, except for ACK-only packets.
+	b.OnPacketSent(now, mss, 1, mss, true)
+	b.OnPacketSent(now, mss, 2, 60, false)
+	b.OnPacketSent(now, 2*mss, 3, mss, true)
+	acks := []congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: mss}, {PacketNumber: 3, BytesAcked: mss}}
+	sample := b.sampler.OnCongestionEvent(now.Add(rtt), acks, nil, 0, infBandwidth, 1)
+	require.Equal(t, BandwidthFromDelta(2*mss, rtt), sample.sampleMaxBandwidth)
+	require.Equal(t, congestion.ByteCount(2*mss), sample.lastPacketSendState.bytesInFlight)
+}
 
 func TestSetMaxDatagramSizeRescalesPacketSizedWindows(t *testing.T) {
 	const oldMaxDatagramSize = congestion.ByteCount(1000)
